@@ -31,7 +31,8 @@ assert_contains "$props" "author" "cp'd file has flowed author"
 mkdir "$MNT/v/blake/sub"
 assert_contains "$(ls "$MNT/v/blake")" "sub" "mkdir created dir"
 
-# A copied tree nests: each file is listed only in its own directory.
+# A copied tree nests: its directories have no filter, so each file is
+# listed only in its own directory.
 mkdir -p "$STORE/tree/inner"
 echo top > "$STORE/tree/top.txt"; echo deep > "$STORE/tree/inner/deep.txt"
 cp -r "$STORE/tree" "$MNT/v/"
@@ -51,7 +52,23 @@ assert_eq "$(ls "$MNT/v/tree")" "" "new dir at the old path is empty"
 mv "$MNT/v/blake/note.txt" "$MNT/v/blake/2024/note.txt"
 assert_contains "$(ls "$MNT/v/blake/2024")" "note.txt" "moved file in dest"
 assert_contains "$("$VFS" prop list "$nid")" "year" "moved file gained dest dir's year"
-assert_not_contains "$(ls "$MNT/v/blake")" "note.txt" "moved file left the source dir"
+# note.txt still shows in /blake too: author=blake flows into /blake/2024, so
+# the moved file keeps it and /blake's filter (author=blake) still matches.
+assert_contains "$(ls "$MNT/v/blake")" "note.txt" "moved file still matches the parent filter"
+
+# mv into a directory the file ALREADY appears in (it matches both filters)
+# must not destroy it: it just loses the source directory's pairs.
+"$VFS" dir mkdir v /drafts >/dev/null
+"$VFS" prop set status=draft v:/drafts >/dev/null
+echo "both" > "$MNT/v/drafts/both.txt"
+bothid=$("$VFS" object id v /drafts/both.txt)
+"$VFS" prop set author=blake "$bothid" >/dev/null
+sleep 0.2
+assert_contains "$(ls "$MNT/v/blake")" "both.txt" "file matches a second filter"
+mv "$MNT/v/drafts/both.txt" "$MNT/v/blake/both.txt"
+assert_eq "$(cat "$MNT/v/blake/both.txt")" "both" "file survives a move into a dir it was already in"
+assert_not_contains "$(ls "$MNT/v/drafts")" "both.txt" "it left the source directory"
+assert_not_contains "$("$VFS" prop list "$bothid")" "status" "it lost the source dir's pair"
 
 # rm deletes the object outright.
 rm "$MNT/v/blake/2024/ext.txt"

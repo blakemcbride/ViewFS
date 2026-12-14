@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The same object is shared across views. An object is listed in a directory
-# when it was placed there (it carries the directory's identity pair) and it
-# satisfies the directory's filter; `object import --into` may name several
-# directories, in different views, so one object surfaces in all of them.
+# The same object is shared across views: a directory with a filter lists
+# every object whose properties satisfy it, so one object surfaces in any
+# view+dir whose filter it matches. A directory without a filter lists only
+# the files put in it, and same-path directories in two views stay apart.
 source "$(dirname "$0")/lib.sh"
 init_store
 
@@ -38,20 +38,35 @@ echo "only-author" > "$STORE/o.txt"
 assert_contains     "$("$VFS" dir ls alpha /by-author/blake)" "o.txt" "o in alpha"
 assert_not_contains "$("$VFS" dir ls beta /2024)" "o.txt" "o not in beta"
 
-# Matching a filter is not enough: an object that was never placed in a
-# directory is not listed there, even with the right properties.
+# Upload first, organize later: an object imported with no directory at all
+# appears in every filtered directory its properties come to satisfy.
 echo "unplaced" > "$STORE/u.txt"
 uid=$("$VFS" object import "$STORE/u.txt" | awk '{print $1}')
+assert_not_contains "$("$VFS" dir ls alpha /by-author/blake)" "u.txt" "no props yet: not in alpha"
 "$VFS" prop set author=blake "$uid" >/dev/null
+assert_contains     "$("$VFS" dir ls alpha /by-author/blake)" "u.txt" "author set: appears in alpha"
+assert_not_contains "$("$VFS" dir ls beta /2024)" "u.txt" "no year yet: not in beta"
 "$VFS" prop set year=2024 "$uid" >/dev/null
-assert_not_contains "$("$VFS" dir ls alpha /by-author/blake)" "u.txt" "unplaced not in alpha"
-assert_not_contains "$("$VFS" dir ls beta /2024)" "u.txt" "unplaced not in beta"
-assert_contains "$("$VFS" find --prop author=blake --prop year=2024)" "u.txt" \
-    "unplaced object is still found by property"
+assert_contains     "$("$VFS" dir ls beta /2024)" "u.txt" "year set: appears in beta"
+assert_not_contains "$("$VFS" dir ls alpha /)" "u.txt" "unfiltered root does not collect it"
 
-# Directories with the same path in two views are different directories.
-"$VFS" dir mkdir beta /by-author/blake >/dev/null
-assert_not_contains "$("$VFS" dir ls beta /by-author/blake)" "s.txt" \
+# A directory created AFTER the objects exist collects them just the same.
+"$VFS" dir mkdir alpha /both >/dev/null
+"$VFS" prop set author=blake alpha:/both >/dev/null
+"$VFS" prop set year=2024 alpha:/both >/dev/null
+ls_both=$("$VFS" dir ls alpha /both)
+assert_contains     "$ls_both" "s.txt" "late directory collects s"
+assert_contains     "$ls_both" "u.txt" "late directory collects u"
+assert_not_contains "$ls_both" "o.txt" "late directory excludes o (no year)"
+
+# Unfiltered directories with the same path in two views are different
+# directories: files put in one are not listed in the other.
+"$VFS" dir mkdir alpha /plain >/dev/null
+"$VFS" dir mkdir beta  /plain >/dev/null
+echo "plain" > "$STORE/p.txt"
+"$VFS" object import "$STORE/p.txt" --into alpha:/plain >/dev/null
+assert_contains     "$("$VFS" dir ls alpha /plain)" "p.txt" "file put in alpha:/plain"
+assert_not_contains "$("$VFS" dir ls beta /plain)"  "p.txt" \
     "same-path dir in another view does not share files"
 echo "root" > "$STORE/root.txt"
 "$VFS" object import "$STORE/root.txt" --into alpha:/ >/dev/null

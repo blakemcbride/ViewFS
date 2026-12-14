@@ -3,8 +3,8 @@
 This document walks you through ViewFS by example. Each section is
 short, has commands you can paste, and shows the output you should
 expect. By the end you'll have created a backing store, mounted a
-view, copied a tree into it, built directories that stamp properties
-onto their files, shared one file between two views, queried metadata, and used the
+view, copied a tree into it, loaded files and then built filtered
+directories that collect them, shared one file between two views, queried metadata, and used the
 diagnostic tools.
 
 Before you start, make sure you've followed `INSTALL.md` so you have:
@@ -37,33 +37,35 @@ In ViewFS:
 
 - **Objects** are file-shaped things with a stable 32-hex-character ID
   and a display **name**. Their content lives on disk; their metadata
-  lives in PostgreSQL.
+  lives in PostgreSQL. All objects live in one pool.
 - Every object has a set of **properties** — `key=value` pairs. A key
   may hold several values.
 - **Views** are named directory trees. Only the *directories* are
   stored; there is no table saying which file is in which directory.
-- Every directory has a **filter**, which is also a set of `key=value`
-  pairs. A file appears in a directory exactly when the file's
-  properties include every pair in that directory's filter.
-- Every directory's filter contains one hidden pair that is unique to
-  it, its **identity pair**. A file gains that pair when it is created
-  in, imported into or moved into the directory.
+- A directory may have a **filter**, which is also a set of `key=value`
+  pairs.
+
+There are two kinds of directory:
+
+- **A filtered directory** lists every object in the pool whose
+  properties include every pair of its filter. It is a saved query you
+  can `cd` into. It does not matter where, when or how the object was
+  added.
+- **A plain folder** — any directory you have not given a filter —
+  lists only the files put directly in it, like a folder on any
+  filesystem.
 
 In practice this means:
 
-- A file is listed in the directory it was put in, and nowhere else. A
-  tree copied into a mount looks like the tree you copied.
-- A file created in a directory is also given the directory's other
-  filter pairs, so directories stamp properties onto their files.
-- One object can be put in several directories, in several views. There
-  are no copies; an edit through one is seen through all.
-- A file that loses one of a directory's filter pairs stops being
-  listed there. The object still exists.
-
-The everyday workflow is: create a view, mount it, and use ordinary
-tools (`cp`, `mkdir`, `mv`, redirection, …). Add filters to
-directories when you want their files to carry properties you can
-query and share by.
+- You can load files and describe them first, and design directories
+  afterwards. A filtered directory made today collects files loaded
+  last month.
+- One object appears in every filtered directory it matches, in every
+  view. There are no copies; an edit through one is seen through all.
+- A file created in a directory is given that directory's filter
+  pairs, so it belongs there immediately.
+- A tree copied into a mount is made of plain folders, so it looks
+  like the tree you copied.
 
 ---
 
@@ -188,9 +190,8 @@ hello.c
 ```
 
 Each new file became one **object** on disk (under
-`$VIEWFS_STORE/objects/<aa>/<id>`) carrying the identity pair of the
-directory it was created in. Each `mkdir` added a directory to the
-view.
+`$VIEWFS_STORE/objects/<aa>/<id>`). Each `mkdir` added a plain folder to
+the view, and each file is listed in the folder it was created in.
 
 ---
 
@@ -232,9 +233,10 @@ vfs prop list "$HELLO"
 properties of f0f597f5420dd27ef497ceec6a782e14:
 ```
 
-The list is empty. The identity pair is there, but keys beginning with
-`vfs.` belong to the system: they are never shown, and you cannot set
-or unset them.
+The list is empty: `hello.c` was created in a plain folder, so it has
+no properties you can see. (ViewFS remembers which plain folder a file
+was put in with a hidden property; keys beginning with `vfs.` belong
+to the system, are never shown, and cannot be set or unset.)
 
 ---
 
@@ -262,9 +264,9 @@ names. Targets come last, so a property is always written as one
 
 ---
 
-## 8. Directory filters and flow
+## 8. Filtered directories and flow
 
-Give a directory filter pairs and every file put there gains them. By
+Give a directory filter pairs and it becomes a filtered directory. By
 default a pair applies only to that directory. Mark it `--flow` and it
 also applies to every directory below.
 
@@ -302,118 +304,180 @@ vfs prop list "$T1"
 
 ```
 /home/you/mnt/programming/projects/compiler:
-parse.c  tests
+parse.c  t1.c  tests
 
 /home/you/mnt/programming/projects/compiler/tests:
 t1.c
 
-properties of ac5900e364f3b18c41e21ba95e71bf61:
+properties of 3a2a310f94e6906abd89a29fadb325f6:
   kind                     test
   project                  compiler
 ```
 
-`t1.c` was stamped with `kind=test` and the flowed `project=compiler`.
-It is listed in `tests` only, not in the parent.
+`t1.c` was given `kind=test` and the flowed `project=compiler`. It is
+listed in `tests`, and also in `compiler`, because it satisfies that
+filter too. With flow, a filtered child is always a subset of its
+parent. `/projects` and the root are plain folders, so neither lists
+these files.
 
-A filter is also a condition. Take a required pair away from a file
-and the directory stops listing it; put it back and it returns:
+A filter is a condition, not a container. Take a required pair away
+and the directory stops listing the file; put it back and it returns:
 
 ```sh
 vfs prop unset kind=test "$T1"
-ls ~/mnt/programming/projects/compiler/tests      # empty
+ls ~/mnt/programming/projects/compiler/tests      # empty; still in compiler/
 vfs prop set kind=test "$T1"
 ls ~/mnt/programming/projects/compiler/tests      # t1.c
 ```
 
-For the same reason, **set a directory's filter before you fill it**.
-Adding a pair to a directory that already has files hides the ones
-that lack it, until you give them the pair by ID (`vfs prop set
-KEY=VALUE <id>`; `vfs object list` shows the IDs).
+If you give a filter to a plain folder that already has files, the
+files that lack the new pair stop being listed there. They still exist
+(`vfs object list`), and reappear when given the pair.
 
 ---
 
-## 9. Sharing one file across views
+## 9. Load first, organize later
 
-One object can be put in more than one directory, in more than one
-view. Create a second view:
+Files do not have to be put in a directory at all. `vfs object import`
+reads a host file into the pool:
+
+```sh
+echo 'Chapter one' > /tmp/ch1.txt
+echo 'Chapter two' > /tmp/ch2.txt
+echo 'Shopping'    > /tmp/list.txt
+
+vfs object import /tmp/ch1.txt
+vfs object import /tmp/ch2.txt
+vfs object import /tmp/list.txt
+vfs object list --orphaned
+```
+
+```
+853c44b5d774d899089ede825f74858a  imported from /tmp/ch1.txt as 'ch1.txt'
+4e378212ee964953b19da066eb918c03  imported from /tmp/ch2.txt as 'ch2.txt'
+5d9828b690031f9a4302bf9cf1d1ac6a  imported from /tmp/list.txt as 'list.txt'
+4e378212ee964953b19da066eb918c03  file     ch2.txt                          12  mode=0644
+5d9828b690031f9a4302bf9cf1d1ac6a  file     list.txt                          9  mode=0644
+853c44b5d774d899089ede825f74858a  file     ch1.txt                          12  mode=0644
+```
+
+`--orphaned` lists objects with no properties, which is what these are
+so far. Describe them (an ID prefix is enough, and several targets may
+be given):
+
+```sh
+vfs prop set author=blake 853c 4e37
+vfs prop set status=draft 4e37
+vfs prop set author=blake "$HELLO"     # an existing file, too
+```
+
+Now design directories over them, in a new view:
 
 ```sh
 vfs view create writing 'docs and notes'
 vfs dir mkdir writing /by-author/blake
 vfs prop set author=blake writing:/by-author/blake
+vfs dir mkdir writing /drafts
+vfs prop set status=draft writing:/drafts
 
 mkdir -p ~/mnt/writing
 vfs mount writing ~/mnt/writing
+ls ~/mnt/writing ~/mnt/writing/by-author/blake ~/mnt/writing/drafts
 ```
 
-`vfs object import` reads a host file into the store, and
-`--into VIEW:DIR` puts it in a directory. Repeat `--into` to put the
-same object in several:
+```
+/home/you/mnt/writing:
+by-author  drafts
+
+/home/you/mnt/writing/by-author/blake:
+ch1.txt  ch2.txt  hello.c
+
+/home/you/mnt/writing/drafts:
+ch2.txt
+```
+
+Nothing was copied or moved. The directories were created after the
+files and collected them by their properties. `ch2.txt` is in two
+directories; `hello.c` is in this view and in `programming:/src`;
+`list.txt` has no properties and is in none. The root of `writing` is
+a plain folder and lists no files.
+
+Change a property and the mounts follow, without a remount:
 
 ```sh
-echo '# Project Notes' > /tmp/notes.md
-
-vfs object import /tmp/notes.md \
-    --into programming:/src \
-    --into writing:/by-author/blake
+vfs prop set status=draft 853c
+ls ~/mnt/writing/drafts
 ```
 
 ```
-  -> programming:/src (gained dir properties)
-  -> writing:/by-author/blake (gained dir properties)
-a8d48fa75a9bc7360f58542f5aa05326  imported from /tmp/notes.md as 'notes.md'
+853c44b5d774d899089ede825f74858a  status=draft
+ch1.txt  ch2.txt
 ```
 
-The object gained `author=blake` from the second directory, and it is
-listed in both. Edit it through one mount and read it through the
-other:
-
-```sh
-echo 'EDITED THROUGH PROGRAMMING' > ~/mnt/programming/src/notes.md
-cat ~/mnt/writing/by-author/blake/notes.md
-```
-
-```
-EDITED THROUGH PROGRAMMING
-```
-
-Views are separate trees. The root of `writing` does not show the
-files in the root of `programming`, and directories with the same path
-in two views are different directories.
-
-Other options on import: `--name NAME` sets a display name other than
-the file's basename. Without `--into` the object is in no directory;
-you can still find it by ID, with `vfs find`, or with
-`vfs object list --orphaned`.
+`vfs object import` also takes `--into VIEW:DIR` (repeatable), which
+gives the new object that directory's pairs in the same step, and
+`--name NAME` to set a display name other than the file's basename.
 
 ---
 
-## 10. Moving and renaming
+## 10. One object, many places
+
+Edit `hello.c` through one view and read it through the other:
+
+```sh
+echo '/* edited */' >> ~/mnt/programming/src/hello.c
+tail -1 ~/mnt/writing/by-author/blake/hello.c
+```
+
+```
+/* edited */
+```
+
+A file created in a filtered directory is given its pairs, so it joins
+every other directory those pairs satisfy:
+
+```sh
+echo 'Chapter three' > ~/mnt/writing/drafts/ch3.txt
+vfs prop list "$(vfs object id writing /drafts/ch3.txt)"
+```
+
+```
+properties of 831a9a4dde3a5ec6578b26422b8e5e6b:
+  status                   draft
+```
+
+Plain folders are different: they are separate per view, and a file
+put in one is listed there only. Directories with the same path in two
+views do not share files unless both are filters that match them.
+
+---
+
+## 11. Moving, renaming and copying
 
 `mv` of a file inside a mount keeps the same object. It removes the
 source directory's effective pairs, adds the destination's, and sets
 the new name. Other properties are kept.
 
 ```sh
-NOTES=$(vfs object id programming /src/notes.md)
-mv ~/mnt/programming/src/notes.md ~/mnt/programming/projects/compiler/notes.md
-vfs prop list "$NOTES"
-ls ~/mnt/writing/by-author/blake
+mv ~/mnt/writing/drafts/ch1.txt ~/mnt/writing/by-author/blake/
+ls ~/mnt/writing/drafts ~/mnt/writing/by-author/blake
 ```
 
 ```
-properties of a8d48fa75a9bc7360f58542f5aa05326:
-  author                   blake
-  project                  compiler
-notes.md
+/home/you/mnt/writing/by-author/blake:
+ch1.txt  ch2.txt  hello.c
+
+/home/you/mnt/writing/drafts:
+ch2.txt  ch3.txt
 ```
 
-The file left `/src`, gained `project=compiler`, and is still in the
-`writing` view: only the source directory's hold on it was swapped. A
-name belongs to the object, so renaming a shared file renames it
-everywhere.
+`ch1.txt` was already in `by-author/blake`; the move took away
+`status=draft`, so it left `drafts`. Moving is re-describing. A name
+belongs to the object, so renaming a file renames it everywhere it
+appears.
 
-`mv` of a directory carries its files and subdirectories with it:
+`mv` of a directory carries its filter, its subdirectories and, for
+plain folders, the files in them:
 
 ```sh
 mv ~/mnt/programming/sample-tree ~/mnt/programming/samples
@@ -431,17 +495,12 @@ math.h
 A move between two different mounts is not a rename; the shell falls
 back to copy-and-delete, which creates a new object.
 
----
-
-## 11. Copying, and files with the same name
-
 There are two kinds of copy:
 
 - `cp` through a mount creates a **new object** that has only the
   destination directory's effective pairs.
 - `vfs object copy ID VIEW:DIR` creates a new object that keeps the
-  source's properties and also gains the destination directory's. The
-  copy is placed in the destination only.
+  source's properties and also gains the destination directory's.
 
 ```sh
 vfs object copy "$HELLO" programming:/src
@@ -449,22 +508,23 @@ ls ~/mnt/programming/src
 ```
 
 ```
-87dff8addce7c7248bd286b3edc7e36e  copied from f0f597f5420dd27ef497ceec6a782e14 into programming:/src
-hello.c~87df  hello.c~f0f5
+459a6f62f5636f161be7d867ede4dce0  copied from 9dc25711486bad1ddd5f0a75d4cc5366 into programming:/src
+hello.c~459a  hello.c~9dc2
 ```
 
-Copying into the directory the original is in leaves two objects named
-`hello.c` there. When two objects in one directory share a name, each
-is listed as `name~<id-prefix>` and can be opened by that name. Give
-one a different name and both are shown plainly again:
+When two objects in one directory share a name, each is listed as
+`name~<id-prefix>` and can be opened by that name. The copy kept
+`author=blake`, so the same pair of names now shows in
+`writing:/by-author/blake` as well. Give one a different name and both
+are shown plainly again:
 
 ```sh
-vfs object name 87df hello-copy.c
+vfs object name 459a hello-copy.c
 ls ~/mnt/programming/src
 ```
 
 ```
-87dff8addce7c7248bd286b3edc7e36e renamed to 'hello-copy.c'
+459a6f62f5636f161be7d867ede4dce0 renamed to 'hello-copy.c'
 hello.c  hello-copy.c
 ```
 
@@ -475,19 +535,32 @@ hello.c  hello-copy.c
 ## 12. Removing things
 
 **`rm` deletes the object.** Its content is removed and it disappears
-from every directory and view it was in. To take a file out of one
-directory while keeping it elsewhere, `mv` it, or unset one of that
-directory's filter pairs on it (§8).
+from every directory and view it appeared in. To take a file out of
+one filtered directory and keep it, unset the property that makes it
+match (`vfs prop unset KEY ID`), or `mv` it elsewhere.
+
+For the same reason, **do not `rm -r` a filtered directory** unless you
+mean to destroy every object it lists.
 
 `rmdir` refuses a directory that has subdirectories or lists any file:
 
 ```sh
-rmdir ~/mnt/programming/src
+rmdir ~/mnt/writing/drafts
 ```
 
 ```
-rmdir: failed to remove '/home/you/mnt/programming/src': Directory not empty
+rmdir: failed to remove '/home/you/mnt/writing/drafts': Directory not empty
 ```
+
+To retire a filtered directory without touching its files, remove its
+filter and then remove it:
+
+```sh
+vfs prop unset status writing:/drafts
+```
+
+It is now a plain folder holding only what was created in it
+(`ch3.txt` here); move or delete that, then `rmdir`.
 
 ---
 
@@ -497,11 +570,11 @@ Properties are multi-valued. A "tag" is simply a property whose key is
 `tag`.
 
 ```sh
-vfs prop set   author=jane "$NOTES"     # a second value for the same key
-vfs prop list  "$NOTES"
-vfs prop unset author=jane "$NOTES"     # drop just that value
-vfs prop unset project "$T1"            # a bare KEY drops every value
-vfs prop set   project=compiler "$T1"
+vfs prop set   author=jane "$HELLO"     # a second value for the same key
+vfs prop list  "$HELLO"
+vfs prop unset author=jane "$HELLO"     # drop just that value
+vfs prop unset author "$HELLO"          # a bare KEY drops every value
+vfs prop set   author=blake "$HELLO"    # put it back
 ```
 
 `find` queries the whole store, whatever directory the objects are in.
@@ -512,12 +585,7 @@ vfs find --prop project=compiler
 vfs find --prop author
 ```
 
-```
-a8d48fa75a9bc7360f58542f5aa05326  file     notes.md                         27
-29bb974d6e7a679fb53549e736601403  file     parse.c                           7
-ac5900e364f3b18c41e21ba95e71bf61  file     t1.c                             11
-a8d48fa75a9bc7360f58542f5aa05326  file     notes.md                         27
-```
+`find` prints one line per matching object: ID, kind, name and size.
 
 The same properties are visible as extended attributes under
 `user.viewfs.<key>`:
@@ -539,8 +607,9 @@ of the key. Use `vfs prop set` to add a second value. Only the
 `user.viewfs.` prefix is honored; other xattr names return `ENOTSUP`,
 and the reserved `vfs.` keys are hidden and cannot be set.
 
-Because a directory's filter is a condition, changing a property with
-`setfattr` can de-list a file exactly as `vfs prop unset` does.
+Because filters are conditions on properties, changing one with
+`setfattr` moves a file into or out of filtered directories exactly as
+`vfs prop` does.
 
 ---
 
@@ -574,7 +643,7 @@ vfs check
 
 ```
 [1/3] DB integrity:
-  objects with no properties:         0
+  objects with no properties:         1
   directories with a missing parent:  0
   directories with bad name/parent:   0
   object_props with no object:        0
@@ -587,15 +656,16 @@ vfs check
   Binary expects:      1
   OK
 [4/4] Checksum coverage:
-  file objects:                       8
-  with checksum:                      8
+  file objects:                       11
+  with checksum:                      11
   without checksum:                   0
 
 Store is consistent.
 ```
 
 "Objects with no properties" is informational, not an error: such an
-object is in no directory. Everything else (missing
+object is in no directory yet (here, `list.txt`), so the count may not
+be 0. Everything else (missing
 content files, size mismatches, content files with no DB row, broken
 directory rows) means something has gone wrong, usually because someone
 touched the backing store or the database directly.
@@ -688,10 +758,9 @@ vfs object delete --orphaned                # delete every such object
 ```
 
 Here "orphaned" means **has no properties at all**, which also means
-the object is in no directory: something imported without `--into`, or
-left behind when its only view was deleted. An object that has user
-properties but is in no directory is not counted; find those with
-`vfs find`.
+the object is in no directory: something imported and never described,
+or a file whose plain folder went away with a deleted view. Check the
+`--dry-run` list before the real thing.
 
 ---
 

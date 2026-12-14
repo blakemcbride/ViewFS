@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mounted read path: ls shows child dirs + computed members; cat works;
-# --ro is enforced; a file is listed only in the directory it was placed in.
+# --ro is enforced; an unfiltered directory lists only the files put in it.
 source "$(dirname "$0")/lib.sh"
 init_store
 
@@ -12,8 +12,8 @@ printf 'alpha\n' > "$STORE/a.txt"
 
 mount_view v "$MNT/v"
 
-# Root lists the /blake dir and the file placed in the root, but not a.txt,
-# which was placed in /blake.
+# The root has no filter: it lists the /blake dir and the file put in the
+# root, but not a.txt, which was put in /blake.
 printf 'top\n' > "$STORE/top.txt"
 "$VFS" object import "$STORE/top.txt" --into v:/ >/dev/null
 sleep 0.2   # let the NOTIFY-driven cache invalidation land

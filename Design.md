@@ -4,10 +4,11 @@ ViewFS uses a **property-driven** membership model: a *view* is a per-view
 tree of **directories**, each carrying a set of property filters, and a
 directory's file contents are **computed** — the objects whose own
 properties are a superset of the directory's *effective* filter. There is no
-placement table; membership is always recomputed. Every directory's filter
-includes a system-managed **identity pair** unique to that directory (§3.5),
-which a file gains when it is put there, so a file is listed only in the
-directories it was put in.
+placement table; membership is always recomputed. A directory with filter
+pairs of its own collects every matching object in the store. A directory
+with none is a plain folder: it requires a system-managed **identity pair**
+unique to it (§3.5), which a file gains when it is put there, so it lists
+only the files put in it.
 
 Linux FUSE 3 prototype of a view-based filesystem.
 Implementation stack: **C + libfuse3 + libpq + PostgreSQL**.
@@ -127,10 +128,11 @@ The model's rules:
 2. **Directories are explicit; files are implied.** Directories form a
    per-view tree with a single root, created via `mkdir` (through the mount
    or the CLI). Files are never directory rows — they appear by matching.
-3. **Each directory carries a set of `(key,value)` pairs.** A freshly
-   `mkdir`'d directory has no user pairs, only its identity pair (§3.5), so
-   it lists exactly the objects that were put in it and nothing else. This
-   holds for a view's root too.
+3. **Each directory carries a set of `(key,value)` pairs.** A directory with
+   one or more user pairs of its own is a **filter**: it matches every object
+   satisfying its effective set. A freshly `mkdir`'d directory has no user
+   pairs and is a **plain folder**: it lists exactly the objects that were
+   put in it (§3.5). This holds for a view's root too.
 4. **Matching is superset with AND semantics.** A file appears in `D` iff
    its properties ⊇ `D`'s effective set. Properties are **multi-valued**:
    a directory pair `author=blake` requires the object have that specific
@@ -285,17 +287,18 @@ SELECT op.object_id
 HAVING count(*) = n;          -- has every required pair
 ```
 
-`n = 0` (empty effective set) short-circuits to "all objects", but since
-every directory has its identity pair (§3.5) `n` is always at least 1. This
-is the single hot query of the system; `object_props_kv` makes the join an
-index scan. The daemon may cache effective sets per directory, invalidated by
-NOTIFY (§5.5).
+`E` here is the *required* set: the effective set, minus the identity pair
+when the directory has user pairs of its own (§3.5). `n = 0` short-circuits
+to "all objects", but `n` is always at least 1 — a plain folder requires its
+identity pair and a filter has at least one user pair. This is the single hot
+query of the system; `object_props_kv` makes the join an index scan. The
+daemon may cache effective sets per directory, invalidated by NOTIFY (§5.5).
 
-### 3.5 The directory identity pair
+### 3.5 The directory identity pair and the matching rule
 
 Superset matching alone makes a filterless directory match every object, so
-a tree copied into a mount would show every file in every directory. To make
-directories nest, each directory carries one extra pair:
+a tree copied into a mount would show every file in every directory. To let
+ordinary folders coexist with filters, each directory carries one extra pair:
 
 ```
 key   = vfs.dir
@@ -303,17 +306,31 @@ value = <view_name>:<dir_path>          e.g.  docs:/reports/2024
 flow  = FALSE
 ```
 
-- It is an ordinary `view_dir_props` row, inserted by `insert_dir()` for
-  every directory including the root. Because it is part of the effective
-  set, the existing machinery does the rest: `create`, `symlink`,
+**The matching rule.** What an object must hold to be listed in `D`:
+
+| `D` has user pairs of its own? | Required set | Result |
+|---|---|---|
+| no (plain folder) | flowed ancestor pairs ∪ `D`'s identity pair | only objects put in `D` |
+| yes (filter) | own pairs ∪ flowed ancestor pairs | every matching object in the store |
+
+It is implemented in one place, `vfs_dir_effective_result()`, which drops the
+identity pair from the required set when the directory has a non-reserved
+pair of its own. "Own" is deliberate: a subdirectory that merely inherits a
+flowed pair stays a plain folder, so a tree copied under a flowing filter
+still nests, while its files gain the flowed pair and so also appear in the
+filtered ancestor.
+
+- The identity pair is an ordinary `view_dir_props` row, inserted by
+  `insert_dir()` for every directory including the root. `vfs_dir_prop_list`
+  with `effective=1` always returns it, so `create`, `symlink`,
   `object import --into` and the destination side of `rename` copy it to the
-  object, and the source side of `rename` removes it.
-- It does **not** flow, so a file is listed in its own directory and not in
-  ancestors or descendants. The view name in the value keeps same-path
-  directories in different views apart.
+  object (even in a filtered directory), and the source side of `rename`
+  removes it. Removing a directory's last user pair therefore turns it back
+  into a plain folder that still lists the files created in it.
+- It does **not** flow, and the view name in the value keeps same-path
+  folders in different views apart.
 - An object may hold several identity pairs (the key is multi-valued like any
-  other): that is how one object is listed in several directories or views
-  (`object import --into A --into B`).
+  other), e.g. after `object import --into A --into B`.
 - The value follows the directory. `vfs_dir_rename` rewrites it on the
   renamed directory, its descendants, and every object holding one of those
   values, in the same transaction. `vfs_dir_remove` and `vfs_view_delete`
@@ -321,13 +338,11 @@ flow  = FALSE
   view of the same name does not resurrect old members.
 - Keys beginning with `vfs.` are reserved (`vfs_prop_key_reserved()`): the
   CLI and the xattr interface hide them and refuse to set or unset them.
-  `vfs object copy` does not copy them, so a copy is placed only in its
-  destination.
+  `vfs object copy` does not copy them.
 
-Consequences: an object with no identity pair is in no directory (reachable
-by id, `find`, or `object list --orphaned` if it has no properties at all);
-and adding a filter pair to a populated directory de-lists the files there
-that lack it, until they are given the pair.
+Consequences: objects can be loaded with no directory at all and organized
+later purely by giving them properties; a file put in a plain folder that is
+later given a filter is listed only if it satisfies that filter.
 
 ---
 
@@ -492,7 +507,9 @@ directory's effective pairs. If post-commit content creation fails,
 
 ### 5.9 Rename within a view
 
-- **File move:** the object's properties become
+- **File move:** if the object already appears under the destination name
+  (it matches both directories) it is not treated as a file to replace. The
+  object's properties become
   `(props − effective(V, src_parent)) + effective(V, dst_parent)` and its
   `name` becomes the new basename; content is untouched. The file thereby
   leaves the source directory and appears in the destination.
@@ -585,21 +602,21 @@ points:
 Per spec §8.3 the README declares the model. **ViewFS uses dynamic,
 property-driven membership:** a directory's contents are computed live by
 the superset query of §3.4 against the directory's effective filter — no
-placement table, no batch materialization step. A directory is a saved query
-whose filter always includes its own identity pair (§3.5), so the query
-returns the objects put in that directory that also satisfy its other pairs.
+placement table, no batch materialization step. A directory with a filter
+*is* a saved query over the whole object pool; a directory without one is a
+plain folder (§3.5).
 
 ### 7.1 Risks and trade-offs
 
 | Risk | Mitigation |
 |---|---|
 | Membership query cost on large stores (relational division per readdir) | `object_props_kv` index + `HAVING count(*)=n`; daemon may cache effective sets per directory, invalidated by NOTIFY. |
-| A filterless directory would match the whole object table | The identity pair (§3.5) gives every directory at least one required pair. |
-| Adding a filter pair to a populated directory hides files lacking it | Documented; the objects survive and reappear when given the pair. Set filters before filling a directory. |
-| An existing object cannot be added to a second directory after the fact | `object import --into` (repeatable) at import time, or `object copy` for a second object; there is no "link" command yet. |
+| A filterless directory would match the whole object table | Plain folders require their identity pair (§3.5), so they list only what was put in them. |
+| Giving a populated plain folder a filter hides files lacking the pair | Documented; the objects survive and reappear when given the pair. |
+| `rm -r` on a filtered directory deletes every matching object store-wide | D3 is documented prominently; retire a filter with `prop unset` + `rmdir`. |
 | Name collisions among many matching objects | D2 id-suffixing; `vfs object name` to rename; collisions logged under `--verbose`. |
 | Through-the-mount `cp` cannot retain the source's extra props | D4: `vfs object copy` is the lossless path; the mount `cp` limitation is documented. |
-| Property edits making a file disappear from a directory it was put in | Inherent to filtering by property; only directories holding the object's identity pair are affected. |
+| `mv`/property edits making a file (dis)appear from unrelated directories | Inherent to a global-by-property model; the set that changes is exactly the objects matching the edited pairs. |
 
 ---
 
@@ -694,7 +711,7 @@ Two tiers:
 
 1. **Unit tests** (libviewfs, exercised by a small C test harness):
    canonicalizer rules, schema migrations, property CRUD, the directory
-   identity pair (§3.5), the `effective()` walk (independent vs. flowed),
+   identity pair and matching rule (§3.5), the `effective()` walk (independent vs. flowed),
    superset membership matching, directory rename, orphan detection, and
    prefix resolution.
 2. **Integration tests** (`tests/integration/*.bats` or shell scripts):

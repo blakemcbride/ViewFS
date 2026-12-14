@@ -1,9 +1,10 @@
 /* DB-backed unit tests for the property-driven membership model (Phase R0).
  *
- * Exercises: the per-directory identity pair (a file is listed only in a
- * directory it was placed in), effective property sets (independent vs
- * flowed), superset membership (multi-value AND), name resolution and
- * ambiguity, orphan listing, and the consistency-check helpers.
+ * Exercises: the matching rule (a directory with no pairs of its own lists
+ * only the files placed in it; a directory with pairs of its own collects
+ * every matching object), effective property sets (independent vs flowed),
+ * superset membership (multi-value AND), name resolution and ambiguity,
+ * orphan listing, directory rename, and the consistency-check helpers.
  *
  * Requires a reachable PostgreSQL. Connection comes from $VIEWFS_TEST_PG
  * (default: host=/var/run/postgresql user=postgres dbname=viewfs). If the
@@ -125,7 +126,7 @@ int main(void) {
     vfs_object_prop_add(s, &e, "author", "blake");
     (void)d;
 
-    /* ---- Identity pair: a directory lists only what was placed in it ---- */
+    /* ---- No pairs of its own: a directory lists only what was placed in it ---- */
     CHECK(vfs_prop_key_reserved("vfs.dir") && !vfs_prop_key_reserved("author"),
           "vfs.* keys are reserved, ordinary keys are not");
     CHECK(identity_pair_count(s, "v", "/") == 1, "root carries its identity pair");
@@ -148,16 +149,22 @@ int main(void) {
     CHECK(count_members(s, "v", "/blake") == 4, "/blake lists the 4 placed objects");
     CHECK(count_members(s, "v", "/") == 1, "placing in /blake does not add to root");
 
+    /* With a pair of its own the directory becomes a pure filter. */
     vfs_dir_prop_add(s, "v", "/blake", "author", "blake", 0 /*no flow*/);
     CHECK(count_members(s, "v", "/blake") == 3, "/blake[author=blake] -> a,b,e");
+    /* g matches the filter but was never placed anywhere: still collected. */
+    vfs_object_id g = mkobj(s, "g.txt");
+    vfs_object_prop_add(s, &g, "author", "blake");
+    CHECK(count_members(s, "v", "/blake") == 4, "filtered dir collects an unplaced match (g)");
+    CHECK(count_members(s, "v", "/") == 1, "unfiltered root still ignores unplaced objects");
+    CHECK(vfs_object_delete(s, &g) == VFS_OK, "object delete g");
 
     /* An object may be placed in several directories (multi-valued key). */
-    place(s, &a, "/blake/2024"); place(s, &c, "/blake/2024");
-    /* f matches the user filter but was never placed -> must not be listed. */
-    vfs_object_id f = mkobj(s, "f.txt");
-    vfs_object_prop_add(s, &f, "year", "2024");
+    place(s, &a, "/blake/2024");
+    CHECK(count_members(s, "v", "/blake/2024") == 1, "unfiltered /blake/2024 lists only a (placed)");
     vfs_dir_prop_add(s, "v", "/blake/2024", "year", "2024", 0 /*no flow*/);
-    /* Independent: /blake/2024 requires only year=2024, NOT author. -> a,c */
+    /* Independent: /blake/2024 requires only year=2024, NOT author, and no
+     * placement: c matches without ever having been put there. -> a,c */
     CHECK(count_members(s, "v", "/blake/2024") == 2, "independent: /blake/2024[year=2024] -> a,c");
     CHECK(effective_prop_count(s, "v", "/blake/2024") == 1, "effective set is own-only (1 pair)");
 
@@ -172,7 +179,6 @@ int main(void) {
     CHECK(vfs_dir_create(s, "v", "/both", 0755) == VFS_OK, "mkdir /both");
     vfs_dir_prop_add(s, "v", "/both", "author", "blake", 0);
     vfs_dir_prop_add(s, "v", "/both", "author", "jane", 0);
-    place(s, &b, "/both"); place(s, &c, "/both");
     /* requires author=blake AND author=jane -> only b (has both) */
     CHECK(count_members(s, "v", "/both") == 1, "/both[author in {blake,jane}] -> b only");
 
@@ -198,6 +204,14 @@ int main(void) {
     vfs_dir_prop_add(s, "v", "/none", "author", "nobody", 0);
     CHECK(count_members(s, "v", "/none") == 0, "/none matches nothing");
     CHECK(vfs_dir_remove(s, "v", "/none") == VFS_OK, "rmdir empty-membership dir ok");
+
+    /* ---- Removing the last pair turns a filter back into a plain folder ---- */
+    CHECK(vfs_dir_create(s, "v", "/tmpf", 0755) == VFS_OK, "mkdir /tmpf");
+    vfs_dir_prop_add(s, "v", "/tmpf", "author", "jane", 0);
+    CHECK(count_members(s, "v", "/tmpf") == 2, "/tmpf[author=jane] -> b,c");
+    CHECK(vfs_dir_prop_delete(s, "v", "/tmpf", "author", "jane") == VFS_OK, "unset /tmpf filter");
+    CHECK(count_members(s, "v", "/tmpf") == 0, "unfiltered again: nothing was placed in /tmpf");
+    CHECK(vfs_dir_remove(s, "v", "/tmpf") == VFS_OK, "rmdir /tmpf");
 
     /* ---- Consistency checks ---- */
     int64_t bad = -1;

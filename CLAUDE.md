@@ -72,18 +72,26 @@ This is the central idea and most code follows from it:
 - Each directory has `(key, value, flow)` pairs (`view_dir_props`). Its
   *effective* set is its own pairs plus ancestor pairs with `flow=true`.
 - An object (`objects` + `object_props`, multi-valued) appears in a directory
-  iff its properties are a superset of that directory's effective set.
+  iff its properties are a superset of that directory's required set.
 - The membership query is a relational division over `object_props`
   (`members.c`, Design.md §3.4). It is the system's hot query.
 
-### Directory identity pair and reserved `vfs.` keys
+### The matching rule: filters vs plain folders
 
-Every directory, root included, carries a hidden non-flowing pair
-`vfs.dir = "<view>:<dir_path>"`, inserted by `insert_dir()` in `view_dirs.c`
-(Design.md §3.5). It is part of the effective set, so a file gains it when put
-in the directory and is therefore listed only where it was put; a copied tree
-nests. One object may hold several identity pairs, which is how it appears in
-several directories or views (`object import --into A --into B`).
+Every directory, root included, carries a hidden non-flowing identity pair
+`vfs.dir = "<view>:<dir_path>"`, inserted by `insert_dir()` in `view_dirs.c`,
+and every file put in a directory gains it (Design.md §3.5).
+
+- A directory with **user pairs of its own** is a filter. Its identity pair
+  is not required, so it lists every matching object in the store, including
+  objects loaded before the directory existed.
+- A directory with **no user pairs of its own** is a plain folder. Its
+  identity pair is required, so it lists only files put in it; a copied tree
+  nests. Inheriting a flowed pair does not make a directory a filter.
+
+The rule lives in one place, `vfs_dir_effective_result()`. Do not reintroduce
+"empty filter matches everything", and do not make filtered directories
+require the identity pair: both were tried and rejected.
 
 The value must track the directory. Anything that renames or removes
 directories has to keep it in step: `vfs_dir_rename()` rewrites it on the
@@ -103,9 +111,11 @@ Consequences that shape the FUSE ops:
   effective pairs, add the destination's, set the new `name`. Content is
   untouched. Directory rename is a prefix rewrite of `view_dirs` plus the
   identity-pair rewrite.
+- A file can already appear in the directory it is being moved to (it
+  matches both). `op_rename` must not treat that as a file to replace.
 - `unlink` deletes the object and its blob, so it disappears from every
-  directory and view it was in.
-- Adding a filter pair to a populated directory de-lists files lacking it.
+  directory and view it was in. `rm -r` on a filtered directory therefore
+  deletes every matching object.
 - An object's display `name` is an attribute of the object. Two members with
   the same name in one directory are shown as `name~<idprefix>`; lookup tries
   the bare name first, then that form.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D2: two objects with the SAME display name are both in one directory.
+# D2: two objects with the SAME display name both match one directory.
 # Through the mount they are individually addressable via a "name~idprefix"
 # suffix; each resolves back to the right object.
 source "$(dirname "$0")/lib.sh"

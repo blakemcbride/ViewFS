@@ -516,7 +516,16 @@ PGresult *vfs_dir_effective_result(vfs_store *s, const char *view,
                             "%s$%d", i ? "," : "", 3 + i);
         off += snprintf(sql + off, sizeof sql - (size_t)off, "))");
     }
-    snprintf(sql + off, sizeof sql - (size_t)off, ")");
+    /* The matching rule: a directory with user pairs of its own is a pure
+     * filter and collects every object that satisfies it, so its identity
+     * pair is left out of the required set. A directory with no user pairs of
+     * its own keeps the identity pair and so lists only objects put in it. */
+    snprintf(sql + off, sizeof sql - (size_t)off,
+        ") AND NOT (key = '" VFS_DIR_IDENTITY_KEY "' AND EXISTS ("
+        "SELECT 1 FROM view_dir_props o "
+        "WHERE o.view_name = $1 AND o.dir_path = $2 "
+        "AND left(o.key, %d) <> '" VFS_PROP_RESERVED_PREFIX "'))",
+        (int)(sizeof VFS_PROP_RESERVED_PREFIX - 1));
 
     PGresult *r = PQexecParams(s->pg, sql, nparams, NULL, params, NULL, NULL, 0);
     free(params);

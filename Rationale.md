@@ -6,17 +6,12 @@ file somewhere" with "describe the file, and let every directory that cares
 collect it." That single inversion removes a surprising amount of friction
 from how we live with large file collections.
 
-> **Where the prototype stands.** This document argues for the idea. The
-> current prototype implements part of it: every directory's filter also
-> contains a hidden identity pair unique to that directory, so a file is
-> listed only in the directories it was put in (created, moved or imported
-> there), and a tree copied into a mount nests like an ordinary one. A file
-> does **not** yet appear in a directory merely because its properties match
-> that directory's filter, which several passages below describe. What works
-> today: directories stamp their properties onto the files put in them, one
-> object can be placed in several directories and views with no copies, a
-> file leaves a directory when it loses one of its filter pairs, and
-> `find --prop` queries the whole store. `Design.md` §3.5 has the details.
+> **Where the prototype stands.** The prototype implements this idea with
+> one refinement. A directory that has a filter behaves exactly as described
+> below: it collects every file whose properties match. A directory that has
+> *no* filter is a plain folder and lists only the files put directly in it,
+> rather than matching everything — so `mkdir` and `cp -r` behave as they do
+> on any filesystem. `Design.md` §3.5 has the details.
 
 ---
 

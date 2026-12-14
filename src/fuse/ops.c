@@ -661,7 +661,11 @@ static int op_rename(const char *from, const char *to, unsigned int flags) {
     vfs_object_id dvictim;
     vfs_error de = vfs_dir_member_by_name(CTX.store, CTX.view_name,
                                           parent_dir(&df), df.name, &dvictim);
-    if (de == VFS_OK) {
+    if (de == VFS_OK && strcmp(dvictim.hex, id.hex) == 0) {
+        /* The object being moved already appears in the destination (it
+         * matches both directories' filters). It is not a victim: fall
+         * through and just swap the source directory's pairs. */
+    } else if (de == VFS_OK) {
         if (flags & RENAME_NOREPLACE) { UNLOCK(); return -EEXIST; }
         vfs_object_delete(CTX.store, &dvictim);
     } else if (de != VFS_ERR_NOTFOUND && de != VFS_ERR_AMBIGUOUS) {

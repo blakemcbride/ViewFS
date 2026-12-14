@@ -16,12 +16,16 @@
  * enforced explicitly. See vfs_prop_key_reserved(). */
 #define VFS_PROP_RESERVED_PREFIX "vfs."
 /* Per-directory identity pair: every directory carries (VFS_DIR_IDENTITY_KEY,
- * "<view_name>:<dir_path>") with flow=FALSE. Membership is "object props
- * superset of the dir's effective filter", so this unique, non-flowing pair is
- * what lets a copied tree nest: a file created in a directory inherits the
- * pair (via apply_dir_props) and so matches only that directory, not its
- * ancestors or siblings, nor a same-named directory in another view. The
- * value must track the directory: it is inserted in insert_dir(), rewritten
+ * "<view_name>:<dir_path>") with flow=FALSE, and every file put in a
+ * directory inherits it (via apply_dir_props / import --into).
+ *
+ * The matching rule (vfs_dir_effective_result): a directory with NO user
+ * pairs of its own requires its identity pair, so it lists only the files
+ * put in it -- that is what lets a copied tree nest. A directory WITH user
+ * pairs of its own is a pure filter: the identity pair is not required, so
+ * it collects every matching object in the store, wherever it was put.
+ *
+ * The value must track the directory: it is inserted in insert_dir(), rewritten
  * (on the directory and on the objects placed in it) by vfs_dir_rename(), and
  * removed from objects by vfs_dir_remove() / vfs_view_delete(). A file move
  * swaps it like any other pair (op_rename). */
@@ -76,8 +80,10 @@ vfs_error vfs_apply_migrations(vfs_store *s);
  * failure. Returns VFS_OK on PGRES_COMMAND_OK or PGRES_TUPLES_OK. */
 vfs_error vfs_exec_simple(vfs_store *s, const char *sql);
 
-/* internal: fetch the DISTINCT effective (key,value) property set of a
- * directory (own pairs + flowed ancestor pairs) as a two-column PGresult.
+/* internal: fetch the DISTINCT (key,value) set an object must hold to be a
+ * member of a directory: own pairs + flowed ancestor pairs, with the identity
+ * pair dropped when the directory has user pairs of its own (see
+ * VFS_DIR_IDENTITY_KEY). Returned as a two-column PGresult.
  * Returns NULL on error (last_error set). Caller PQclear()s the result.
  * dir_path must be canonical ("/" for root). Used by members + find. */
 PGresult *vfs_dir_effective_result(vfs_store *s, const char *view,

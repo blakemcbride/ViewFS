@@ -6,11 +6,11 @@ Membership is **property-driven** — each directory carries a set of
 property/value pairs, and a file appears in a directory exactly when the
 file's properties are a **superset** of that directory's effective set.
 There is no placement table; a directory's contents are *computed* from
-properties. Every directory's set includes a hidden **identity pair** unique
-to that directory, which a file gains when it is created in, imported into or
-moved into the directory — so a file is listed only where it was put, and a
-tree copied into a mount nests as it would on any filesystem. One object can
-be put in several directories, in several views, and is edited in one place.
+properties. Files can be loaded with their properties first and the
+directories designed afterwards: a directory with a filter collects every
+matching file in the store, in any view, with no copies. A directory given no
+filter is a plain folder that lists only the files put in it, so a tree
+copied into a mount nests as it would on any filesystem.
 
 **Source:** <https://github.com/blakemcbride/ViewFS>
 
@@ -25,13 +25,15 @@ be put in several directories, in several views, and is edited in one place.
 
 - Multiple named views over a shared object pool.
 - **Property-driven membership:** directories carry `(key, value)` filter
-  pairs plus a hidden identity pair; a file appears in a directory when its
-  properties are a superset of the directory's effective filter. One object
-  can be placed in many directories and views at once, with no copies and no
-  placement table.
+  pairs; a file appears wherever its properties are a superset of the
+  directory's effective filter. One object surfaces in many directories and
+  views at once, with no copies and no placement table.
+- **Plain folders alongside filters:** a directory with no filter of its own
+  lists only the files put in it (via a hidden per-directory identity pair),
+  so ordinary `mkdir` / `cp -r` trees behave normally.
 - **Per-property "flow":** a directory pair can be marked to cascade to
-  descendant directories, so files created anywhere below gain it; unmarked
-  pairs constrain only their own directory.
+  descendant directories, making a filtered child a strict subset of its
+  parent (cumulative); unmarked pairs constrain only their own directory.
 - Multi-valued properties (a key may hold several values).
 - Directories and their filters persist across unmount and remount.
 - Files mounted under a view are accessed via ordinary POSIX calls
@@ -180,15 +182,19 @@ A view is a named directory tree; each directory carries a property filter.
 ./vfs view delete docs               # removes the view and its directories
 ```
 
-A freshly made directory has no filter pairs of its own, only its hidden
-identity pair (`vfs.dir`, managed by the system and never shown). It
-therefore lists exactly the files that were put in it — created or moved
-there through a mount, or imported with `--into`. Filter pairs you attach
-narrow that further, and are given to every file subsequently put there.
+There are two kinds of directory, and the only difference is whether the
+directory has filter pairs of its own:
 
-Attach a directory's filter **before** filling it: a file already in the
-directory that lacks a newly added pair stops being listed (it still exists;
-give it the pair with `vfs prop set KEY=VALUE <id>` to bring it back).
+- **A plain folder** (no pairs of its own, which is how every directory
+  starts, the view root included) lists exactly the files that were put in
+  it — created or moved there through a mount, or imported with `--into`.
+- **A filtered directory** (one or more pairs of its own) lists **every**
+  object in the store whose properties satisfy its filter, no matter where,
+  when or how the object was added. This is a virtual directory.
+
+Either kind gives its effective pairs to a file put into it. The
+bookkeeping behind plain folders is a hidden identity pair (`vfs.dir`,
+managed by the system and never shown).
 
 ### Attaching property filters to directories
 
@@ -211,8 +217,8 @@ mount; see below).
 ```
 
 With the pairs above, `/reports/2024`'s *effective* filter is
-`{kind=report, year=2024}` (its own `year` plus the flowed `kind`), so a
-file created in `/reports/2024` gains both pairs.
+`{kind=report, year=2024}` (its own `year` plus the flowed `kind`), so it is
+a strict subset of `/reports`, and a file created in it gains both pairs.
 
 Inside a mounted view you rarely need to type `VIEW:DIR` at all — `prop` (and
 `dir mkdir`/`rmdir`/`ls`) infer the target from where you're standing:
@@ -267,15 +273,14 @@ echo 'Q3 revenue' > /tmp/q3.txt
 
 `object import` copies content into `$STORE/objects/<aa>/<id>` via `tmp/` +
 atomic `rename` and inserts the object row; `--into VIEW:DIR` then assigns
-that directory's effective pairs (identity pair included) so the object
-appears there. `--into` may be repeated to put one object in several
-directories, in any views. Without `--into` the object is in no directory; it
-is reachable by id, `vfs find` and `vfs object list --orphaned`. Object IDs
-are 32 hex characters; the CLI accepts any unambiguous prefix.
+that directory's effective pairs so the object appears there, and may be
+repeated. Without `--into` the object simply joins the pool: give it
+properties and it appears in every filtered directory they satisfy. Object
+IDs are 32 hex characters; the CLI accepts any unambiguous prefix.
 
 `vfs object copy <id> VIEW:DIR` duplicates an object's content into a new
 object that keeps the source's properties and additionally gains the
-destination directory's pairs. The copy is placed in the destination only.
+destination directory's pairs.
 
 ### Mounting and unmounting
 
@@ -329,11 +334,17 @@ destination directory's pairs. **`rm` deletes the object outright** — to
 remove a file from one directory without destroying it, change its
 properties instead (`vfs prop unset`, or `mv` it elsewhere).
 
-> Two behaviors that follow directly from the model: a file is listed only
-> in the directory (or directories) it was put in — not in the parent, and
-> not in the view's root; and a file stops being listed in a directory as
-> soon as it no longer has one of that directory's filter pairs, although
-> the object still exists.
+> Behaviors that follow directly from the model: a file in a filtered child
+> directory also appears in its parent whenever the parent's pair is flowed
+> down, since the child is then a strict subset of the parent; a file stops
+> being listed in a filtered directory as soon as it loses one of the
+> filter's pairs, although the object still exists; and `mv` into a filtered
+> directory the file already appears in simply drops the source directory's
+> pairs. All are intentional.
+>
+> Because `rm` deletes the object, `rm -r` on a filtered directory deletes
+> every object it lists, everywhere. To retire a filtered directory, unset
+> its filter pairs (`vfs prop unset`) and then `rmdir` it.
 >
 > When two distinct objects share a display name in the same directory, the
 > mount lists each as `name~<object-id-prefix>` (e.g. `report.txt~a1f8`) so
@@ -341,21 +352,22 @@ properties instead (`vfs prop unset`, or `mv` it elsewhere).
 
 ### How shared objects behave
 
-One object can be put in several directories, in several views — no copies.
-Writing through any mount updates that one underlying object:
+Membership is a pure function of an object's properties and each directory's
+filter, so one object surfaces in every filtered directory and view it
+matches — no copies. Writing through any mount updates that one object:
 
 ```sh
 ./vfs view create archive
 ./vfs dir mkdir archive /2024
 ./vfs prop set year=2024 archive:/2024
-./vfs object import /tmp/summary.txt \
-      --into docs:/reports/2024 --into archive:/2024
-# summary.txt now shows in BOTH docs:/reports/2024 and archive:/2024 —
-# same object, two views.
+# an object with year=2024 now shows in BOTH docs:/reports/2024 and
+# archive:/2024 — same object, two views, two filters.
 ```
 
-Directories with the same path in two views are different directories and do
-not share files. Deleting a view removes its directories; the objects remain.
+The order does not matter: a filtered directory created today collects
+objects loaded last month. Plain folders with the same path in two views are
+different folders and do not share files. Deleting a view removes its
+directories; the objects remain.
 
 Cross-mount changes are propagated to running daemons via PostgreSQL
 `LISTEN/NOTIFY`. Each daemon holds a 2-second FUSE attr/entry cache as a
@@ -418,7 +430,7 @@ time — see [Security limitations](#security-limitations).
 `vfs check` runs four phases:
 
 1. **DB integrity** — objects with no properties (informational; they are
-   in no directory), directory rows whose `parent_path`
+   in no directory yet), directory rows whose `parent_path`
    names a missing directory, directory rows whose `name`/`parent_path` are
    inconsistent with `dir_path`, and `object_props` rows referencing a
    missing object.
@@ -442,11 +454,11 @@ stderr.
 
 `examples/demo.sh` walks through the property model end-to-end: initialize a
 fresh store, build a view with a tree of property filters (including a flowed
-pair), import files that gain those properties, put one object in two
-directories at once, query with `find --prop`, mount and browse, create
-a file inside a filter (watch it gain the directory's pairs), share an
-object with a second view, then unmount/remount and confirm
-everything persists.
+pair), import files that gain those properties, show one object surfacing in
+three directories at once, query with `find --prop`, mount and browse, create
+a file inside a filter (watch it gain the directory's pairs), copy a plain
+tree in and see it nest, re-filter the same objects through a second view,
+then unmount/remount and confirm everything persists.
 
 ```sh
 # Interactive (pauses between each step):
@@ -484,8 +496,9 @@ make int-test      # just the integration suite
 - `test_object_id` — `vfs_object_id_generate` produces distinct 32-char
   lowercase-hex IDs; `vfs_object_id_valid` accepts those and rejects
   empty / short / 33-char / uppercase / non-hex / NULL inputs.
-- `test_props` — (DB-backed) the directory identity pair (files listed only
-  where placed; same-path directories in two views kept apart), effective
+- `test_props` — (DB-backed) the matching rule (a plain folder lists only
+  files placed in it; a filtered directory collects every match; same-path
+  folders in two views kept apart), effective
   property sets (independent vs flowed), superset membership (multi-value
   AND), name resolution + ambiguity, orphan listing, rmdir rules, directory
   rename, and the consistency-check helpers. Skips cleanly if no Postgres is reachable.
@@ -498,10 +511,10 @@ Eight `test_*.sh` scripts exercise the property model end-to-end:
 |---|---|
 | `test_init.sh`        | init + `status` + `check` on a fresh store |
 | `test_dirs_props.sh`  | views, dirs, dir-prop filters (independent vs `--flow`), object props, `find --prop`, multi-value AND, `dir ls`, `object copy`, rmdir rules |
-| `test_mount_read.sh`  | mounted `ls`/`cat`, files listed only where placed, `--ro` enforcement |
-| `test_mount_write.sh` | create (gains dir props), `cp`, `cp -r` (tree nests), `mkdir`, `mv` of files (prop swap) and directories, `rm` (object deleted), persistence across remount |
+| `test_mount_read.sh`  | mounted `ls`/`cat`, plain root lists only files put in it, `--ro` enforcement |
+| `test_mount_write.sh` | create (gains dir props), `cp`, `cp -r` (tree nests), `mkdir`, `mv` of files (prop swap, incl. into a dir the file is already in) and directories, `rm` (object deleted), persistence across remount |
 | `test_dupnames.sh`    | two objects sharing a name in one dir are shown + addressable as `name~<idprefix>` (D2) |
-| `test_cross_view.sh`  | one object placed in two views; isolation; reserved `vfs.` keys |
+| `test_cross_view.sh`  | one object shared across two views by property match; upload-first then filter; isolation of plain folders; reserved `vfs.` keys |
 | `test_check.sh`       | `vfs check` detects a deleted content file and exits non-zero |
 | `test_crash.sh`       | `kill -9` the daemon after `close(2)`; `vfs check` consistent; bytes survive remount |
 
