@@ -7,6 +7,11 @@
 
 #include "internal.h"
 
+int vfs_prop_key_reserved(const char *key) {
+    return key && strncmp(key, VFS_PROP_RESERVED_PREFIX,
+                          sizeof VFS_PROP_RESERVED_PREFIX - 1) == 0;
+}
+
 vfs_error vfs_object_prop_add(vfs_store *s, const vfs_object_id *id,
                               const char *key, const char *value) {
     if (!s || !id || !key || !*key || !value) return VFS_ERR_BADARGS;

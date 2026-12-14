@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mounted read path: ls shows child dirs + computed members; cat works;
-# --ro is enforced; the empty-filter root matches every object.
+# --ro is enforced; a file is listed only in the directory it was placed in.
 source "$(dirname "$0")/lib.sh"
 init_store
 
@@ -12,10 +12,16 @@ printf 'alpha\n' > "$STORE/a.txt"
 
 mount_view v "$MNT/v"
 
-# Root has an empty filter -> matches all objects (a.txt) plus the /blake dir.
+# Root lists the /blake dir and the file placed in the root, but not a.txt,
+# which was placed in /blake.
+printf 'top\n' > "$STORE/top.txt"
+"$VFS" object import "$STORE/top.txt" --into v:/ >/dev/null
+sleep 0.2   # let the NOTIFY-driven cache invalidation land
 root_ls=$(ls "$MNT/v")
-assert_contains "$root_ls" "blake" "root lists the directory"
-assert_contains "$root_ls" "a.txt" "root (empty filter) lists every object"
+assert_contains     "$root_ls" "blake"   "root lists the directory"
+assert_contains     "$root_ls" "top.txt" "root lists the file placed in it"
+assert_not_contains "$root_ls" "a.txt"   "root does not list a file placed in /blake"
+assert_not_contains "$(ls "$MNT/v/blake")" "top.txt" "/blake does not list the root's file"
 
 # /blake lists the matching file.
 assert_contains "$(ls "$MNT/v/blake")" "a.txt" "/blake lists a.txt"

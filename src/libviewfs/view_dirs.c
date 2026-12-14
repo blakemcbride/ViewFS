@@ -46,6 +46,24 @@ static vfs_error insert_dir(vfs_store *s, const char *view, const char *dir_path
         return VFS_ERR_DB;
     }
     PQclear(r);
+
+    /* Stamp the directory's identity pair (VFS_DIR_IDENTITY_KEY ->
+     * "<view>:<dir_path>", flow=FALSE). This is what makes a copied tree nest:
+     * files created here inherit the pair via apply_dir_props and so match
+     * only this directory. ON CONFLICT DO NOTHING keeps the conflict_ok
+     * callers (root, ancestor mkdir -p) idempotent. */
+    const char *idp[3] = { view, dir_path, now_s };
+    PGresult *pr = PQexecParams(s->pg,
+        "INSERT INTO view_dir_props "
+        "(view_name, dir_path, key, value, flow, ctime_ns, mtime_ns) "
+        "VALUES ($1,$2,'" VFS_DIR_IDENTITY_KEY "',$1::text || ':' || $2::text,"
+        "FALSE,$3::bigint,$3::bigint) "
+        "ON CONFLICT (view_name, dir_path, key, value) DO NOTHING",
+        3, NULL, idp, NULL, NULL, 0);
+    if (PQresultStatus(pr) != PGRES_COMMAND_OK) {
+        vfs_seterr_pq(s, pr); PQclear(pr); return VFS_ERR_DB;
+    }
+    PQclear(pr);
     return VFS_OK;
 }
 
@@ -157,6 +175,18 @@ vfs_error vfs_dir_remove(vfs_store *s, const char *view, const char *dir_path) {
     rc = vfs_dir_member_count(s, view, cp.path, &members);
     if (rc != VFS_OK) return rc;
     if (members > 0) return VFS_ERR_NOTEMPTY;
+
+    /* The directory lists nothing, but objects that were placed here and no
+     * longer satisfy its filter still carry its identity pair. Drop those so
+     * they do not reappear if a directory is later created at this path. */
+    r = PQexecParams(s->pg,
+        "DELETE FROM object_props WHERE key = '" VFS_DIR_IDENTITY_KEY "' "
+        "AND value = $1::text || ':' || $2::text",
+        2, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        vfs_seterr_pq(s, r); PQclear(r); return VFS_ERR_DB;
+    }
+    PQclear(r);
 
     r = PQexecParams(s->pg,
         "DELETE FROM view_dirs WHERE view_name = $1 AND dir_path = $2",
@@ -291,13 +321,13 @@ vfs_error vfs_dir_rename(vfs_store *s, const char *view,
     snprintf(like, sizeof like, "%s/%%", sf.path);
 
     /* Step 1: rewrite descendants (view_dir_props follow via ON UPDATE CASCADE). */
-    const char *p1[5] = { view, sf.path, df.path, off_s, like };
+    const char *p1[4] = { view, df.path, off_s, like };
     PGresult *r = PQexecParams(s->pg,
         "UPDATE view_dirs SET "
-        "  dir_path    = $3 || substr(dir_path,    $4::int), "
-        "  parent_path = $3 || substr(parent_path, $4::int) "
-        "WHERE view_name = $1 AND dir_path LIKE $5",
-        5, NULL, p1, NULL, NULL, 0);
+        "  dir_path    = $2::text || substr(dir_path,    $3::int), "
+        "  parent_path = $2::text || substr(parent_path, $3::int) "
+        "WHERE view_name = $1 AND dir_path LIKE $4",
+        4, NULL, p1, NULL, NULL, 0);
     if (PQresultStatus(r) != PGRES_COMMAND_OK) {
         vfs_seterr_pq(s, r); PQclear(r); vfs_exec_simple(s, "ROLLBACK");
         return VFS_ERR_DB;
@@ -311,6 +341,39 @@ vfs_error vfs_dir_rename(vfs_store *s, const char *view,
         "UPDATE view_dirs SET dir_path = $2, parent_path = $3, name = $4 "
         "WHERE view_name = $1 AND dir_path = $5",
         5, NULL, p2, NULL, NULL, 0);
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        vfs_seterr_pq(s, r); PQclear(r); vfs_exec_simple(s, "ROLLBACK");
+        return VFS_ERR_DB;
+    }
+    PQclear(r);
+
+    /* Step 3: the identity pair names the directory's path, so it moves too:
+     * first on the renamed directory and its descendants ... */
+    const char *p3[2] = { view, df.path };
+    r = PQexecParams(s->pg,
+        "UPDATE view_dir_props SET value = view_name || ':' || dir_path "
+        "WHERE view_name = $1 AND key = '" VFS_DIR_IDENTITY_KEY "' "
+        "  AND (dir_path = $2::text "
+        "       OR left(dir_path, length($2::text) + 1) = $2::text || '/')",
+        2, NULL, p3, NULL, NULL, 0);
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        vfs_seterr_pq(s, r); PQclear(r); vfs_exec_simple(s, "ROLLBACK");
+        return VFS_ERR_DB;
+    }
+    PQclear(r);
+
+    /* ... then on every object placed in any of them, so the files stay put. */
+    char old_id[VFS_PATH_MAX * 2], new_id[VFS_PATH_MAX * 2];
+    snprintf(old_id, sizeof old_id, "%s:%s", view, sf.path);
+    snprintf(new_id, sizeof new_id, "%s:%s", view, df.path);
+    const char *p4[2] = { old_id, new_id };
+    r = PQexecParams(s->pg,
+        "UPDATE object_props "
+        "SET value = $2::text || substr(value, length($1::text) + 1) "
+        "WHERE key = '" VFS_DIR_IDENTITY_KEY "' "
+        "  AND (value = $1::text "
+        "       OR left(value, length($1::text) + 1) = $1::text || '/')",
+        2, NULL, p4, NULL, NULL, 0);
     if (PQresultStatus(r) != PGRES_COMMAND_OK) {
         vfs_seterr_pq(s, r); PQclear(r); vfs_exec_simple(s, "ROLLBACK");
         return VFS_ERR_DB;

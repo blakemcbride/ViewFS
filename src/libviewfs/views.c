@@ -34,7 +34,18 @@ vfs_error vfs_view_create(vfs_store *s, const char *name, const char *descriptio
 vfs_error vfs_view_delete(vfs_store *s, const char *name) {
     if (!s || !name) return VFS_ERR_BADARGS;
     const char *params[1] = { name };
+    /* Objects placed in this view's directories carry identity pairs
+     * ("<view>:<dir_path>"). Remove them so the objects do not reappear if a
+     * view of the same name is created later. The objects themselves stay. */
     PGresult *r = PQexecParams(s->pg,
+        "DELETE FROM object_props WHERE key = '" VFS_DIR_IDENTITY_KEY "' "
+        "AND left(value, length($1::text) + 2) = $1::text || ':/'",
+        1, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        vfs_seterr_pq(s, r); PQclear(r); return VFS_ERR_DB;
+    }
+    PQclear(r);
+    r = PQexecParams(s->pg,
         "DELETE FROM views WHERE view_name = $1",
         1, NULL, params, NULL, NULL, 0);
     if (PQresultStatus(r) != PGRES_COMMAND_OK) {

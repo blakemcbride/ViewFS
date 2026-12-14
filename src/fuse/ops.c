@@ -803,6 +803,7 @@ static int op_getxattr(const char *path, const char *name, char *value, size_t s
     trace("getxattr %s name=%s", path, name);
     if (strncmp(name, XATTR_PREFIX, XATTR_PREFIX_LEN) != 0) return -ENOTSUP;
     const char *key = name + XATTR_PREFIX_LEN;
+    if (vfs_prop_key_reserved(key)) return -ENODATA;   /* internal; hidden */
     vfs_canon_path cp;
     int rc = canon(path, &cp);
     if (rc) return rc;
@@ -832,6 +833,7 @@ static int op_setxattr(const char *path, const char *name, const char *value,
     if (strncmp(name, XATTR_PREFIX, XATTR_PREFIX_LEN) != 0) return -ENOTSUP;
     const char *key = name + XATTR_PREFIX_LEN;
     if (!*key) return -EINVAL;
+    if (vfs_prop_key_reserved(key)) return -EPERM;   /* system-managed key */
     for (size_t i = 0; i < size; i++) if (value[i] == '\0') return -EINVAL;
 
     char *vcopy = malloc(size + 1);
@@ -870,6 +872,7 @@ static int op_setxattr(const char *path, const char *name, const char *value,
 struct listx_ctx { char keys[256][VFS_NAME_MAX + 1]; int n; char last[VFS_NAME_MAX + 1]; };
 static void listx_cb(const vfs_prop_row *p, void *ud) {
     struct listx_ctx *l = ud;
+    if (vfs_prop_key_reserved(p->key)) return;          /* internal; hidden */
     if (l->n > 0 && !strcmp(l->last, p->key)) return;   /* dedupe (ordered) */
     if (l->n < 256) {
         snprintf(l->keys[l->n], sizeof l->keys[l->n], "%s", p->key);

@@ -1,7 +1,8 @@
 /* DB-backed unit tests for the property-driven membership model (Phase R0).
  *
- * Exercises: effective property sets (independent vs flowed), superset
- * membership (multi-value AND, empty-set-matches-all), name resolution and
+ * Exercises: the per-directory identity pair (a file is listed only in a
+ * directory it was placed in), effective property sets (independent vs
+ * flowed), superset membership (multi-value AND), name resolution and
  * ambiguity, orphan listing, and the consistency-check helpers.
  *
  * Requires a reachable PostgreSQL. Connection comes from $VIEWFS_TEST_PG
@@ -38,8 +39,18 @@ static int64_t count_members(vfs_store *s, const char *view, const char *dir) {
                                 dir, vfs_error_str(rc), vfs_store_last_error(s)); return -1; }
     return g_count;
 }
+/* Counts user-visible pairs only; the reserved identity pair is skipped. */
 static void prop_count_cb(const vfs_dirprop_row *row, void *ud) {
-    (void)row; (*(int *)ud)++;
+    if (vfs_prop_key_reserved(row->key)) return;
+    (*(int *)ud)++;
+}
+static void ident_count_cb(const vfs_dirprop_row *row, void *ud) {
+    if (!strcmp(row->key, "vfs.dir")) (*(int *)ud)++;
+}
+static int identity_pair_count(vfs_store *s, const char *view, const char *dir) {
+    int n = 0;
+    vfs_dir_prop_list(s, view, dir, 1, ident_count_cb, &n);
+    return n;
 }
 static int effective_prop_count(vfs_store *s, const char *view, const char *dir) {
     int n = 0;
@@ -54,6 +65,18 @@ static vfs_object_id mkobj(vfs_store *s, const char *name) {
     if (rc != VFS_OK) { fprintf(stderr, "mkobj(%s) failed: %s\n",
                                 name, vfs_store_last_error(s)); exit(2); }
     return id;
+}
+
+/* Place an object in a directory of view "v" the way create / import --into
+ * do: give it that directory's identity pair (key "vfs.dir", value
+ * "<view>:<dir_path>"). */
+static void place(vfs_store *s, const vfs_object_id *id, const char *dir) {
+    char val[512];
+    snprintf(val, sizeof val, "v:%s", dir);
+    if (vfs_object_prop_add(s, id, "vfs.dir", val) != VFS_OK) {
+        fprintf(stderr, "place(%s) failed: %s\n", dir, vfs_store_last_error(s));
+        exit(2);
+    }
 }
 
 int main(void) {
@@ -102,19 +125,37 @@ int main(void) {
     vfs_object_prop_add(s, &e, "author", "blake");
     (void)d;
 
-    /* ---- Empty-set root matches all 5 objects ---- */
-    CHECK(count_members(s, "v", "/") == 5, "root (empty filter) matches all 5");
+    /* ---- Identity pair: a directory lists only what was placed in it ---- */
+    CHECK(vfs_prop_key_reserved("vfs.dir") && !vfs_prop_key_reserved("author"),
+          "vfs.* keys are reserved, ordinary keys are not");
+    CHECK(identity_pair_count(s, "v", "/") == 1, "root carries its identity pair");
+    CHECK(count_members(s, "v", "/") == 0, "root lists nothing until something is placed");
+    vfs_object_id r = mkobj(s, "r.txt");
+    place(s, &r, "/");
+    CHECK(count_members(s, "v", "/") == 1, "root lists the one object placed in it");
 
     /* ---- Directory filters ---- */
     CHECK(vfs_dir_create(s, "v", "/blake", 0755) == VFS_OK, "mkdir /blake");
     CHECK(vfs_dir_create(s, "v", "/blake/2024", 0755) == VFS_OK, "mkdir /blake/2024 (auto-parents)");
 
-    /* Fresh, empty-prop directory also matches everything. */
-    CHECK(count_members(s, "v", "/blake") == 5, "empty /blake matches all 5");
+    CHECK(identity_pair_count(s, "v", "/blake/2024") == 1,
+          "a directory has exactly its own identity pair (not its parent's)");
+
+    /* A fresh directory lists nothing; placing objects fills it. */
+    CHECK(count_members(s, "v", "/blake") == 0, "fresh /blake is empty");
+    place(s, &a, "/blake"); place(s, &b, "/blake");
+    place(s, &c, "/blake"); place(s, &e, "/blake");
+    CHECK(count_members(s, "v", "/blake") == 4, "/blake lists the 4 placed objects");
+    CHECK(count_members(s, "v", "/") == 1, "placing in /blake does not add to root");
 
     vfs_dir_prop_add(s, "v", "/blake", "author", "blake", 0 /*no flow*/);
     CHECK(count_members(s, "v", "/blake") == 3, "/blake[author=blake] -> a,b,e");
 
+    /* An object may be placed in several directories (multi-valued key). */
+    place(s, &a, "/blake/2024"); place(s, &c, "/blake/2024");
+    /* f matches the user filter but was never placed -> must not be listed. */
+    vfs_object_id f = mkobj(s, "f.txt");
+    vfs_object_prop_add(s, &f, "year", "2024");
     vfs_dir_prop_add(s, "v", "/blake/2024", "year", "2024", 0 /*no flow*/);
     /* Independent: /blake/2024 requires only year=2024, NOT author. -> a,c */
     CHECK(count_members(s, "v", "/blake/2024") == 2, "independent: /blake/2024[year=2024] -> a,c");
@@ -131,6 +172,7 @@ int main(void) {
     CHECK(vfs_dir_create(s, "v", "/both", 0755) == VFS_OK, "mkdir /both");
     vfs_dir_prop_add(s, "v", "/both", "author", "blake", 0);
     vfs_dir_prop_add(s, "v", "/both", "author", "jane", 0);
+    place(s, &b, "/both"); place(s, &c, "/both");
     /* requires author=blake AND author=jane -> only b (has both) */
     CHECK(count_members(s, "v", "/both") == 1, "/both[author in {blake,jane}] -> b only");
 
@@ -165,6 +207,31 @@ int main(void) {
     /* ---- Delete object removes it from every directory ---- */
     CHECK(vfs_object_delete(s, &a) == VFS_OK, "object delete a");
     CHECK(count_members(s, "v", "/blake/2024") == 0, "after delete, /blake/2024 empty");
+
+    /* ---- Directory rename carries the placed files with it ---- */
+    CHECK(vfs_dir_create(s, "v", "/t/sub", 0755) == VFS_OK, "mkdir /t/sub");
+    vfs_object_id t1 = mkobj(s, "t1.txt"), t2 = mkobj(s, "t2.txt");
+    place(s, &t1, "/t"); place(s, &t2, "/t/sub");
+    CHECK(vfs_dir_rename(s, "v", "/t", "/moved") == VFS_OK, "rename /t -> /moved");
+    CHECK(count_members(s, "v", "/moved") == 1, "renamed dir still lists its file");
+    CHECK(count_members(s, "v", "/moved/sub") == 1, "renamed subdir still lists its file");
+    CHECK(vfs_dir_create(s, "v", "/t", 0755) == VFS_OK, "mkdir a new /t at the old path");
+    CHECK(count_members(s, "v", "/t") == 0, "new dir at the old path starts empty");
+
+    /* ---- A same-named directory in another view is a different directory ---- */
+    CHECK(vfs_view_create(s, "w", NULL) == VFS_OK, "view_create w");
+    CHECK(vfs_dir_create(s, "w", "/moved", 0755) == VFS_OK, "mkdir w:/moved");
+    CHECK(count_members(s, "w", "/moved") == 0, "w:/moved does not list v:/moved's file");
+    CHECK(count_members(s, "w", "/") == 0, "w:/ does not list v:/'s file");
+
+    /* ---- rmdir / view delete drop the identity pairs left on objects ---- */
+    vfs_dir_prop_add(s, "v", "/moved/sub", "k", "nomatch", 0);  /* hides t2 */
+    CHECK(vfs_dir_remove(s, "v", "/moved/sub") == VFS_OK, "rmdir dir whose filter hides its file");
+    CHECK(vfs_dir_create(s, "v", "/moved/sub", 0755) == VFS_OK, "recreate /moved/sub");
+    CHECK(count_members(s, "v", "/moved/sub") == 0, "recreated dir does not resurrect old file");
+    CHECK(vfs_view_delete(s, "v") == VFS_OK, "view delete v");
+    CHECK(vfs_view_create(s, "v", NULL) == VFS_OK, "recreate view v");
+    CHECK(count_members(s, "v", "/") == 0, "recreated view root does not resurrect old files");
 
     vfs_store_close(s);
 

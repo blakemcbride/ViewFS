@@ -3,8 +3,11 @@
 ViewFS uses a **property-driven** membership model: a *view* is a per-view
 tree of **directories**, each carrying a set of property filters, and a
 directory's file contents are **computed** — the objects whose own
-properties are a superset of the directory's *effective* filter. Nothing
-stores "object X lives in directory D"; membership is always recomputed.
+properties are a superset of the directory's *effective* filter. There is no
+placement table; membership is always recomputed. Every directory's filter
+includes a system-managed **identity pair** unique to that directory (§3.5),
+which a file gains when it is put there, so a file is listed only in the
+directories it was put in.
 
 Linux FUSE 3 prototype of a view-based filesystem.
 Implementation stack: **C + libfuse3 + libpq + PostgreSQL**.
@@ -125,9 +128,9 @@ The model's rules:
    per-view tree with a single root, created via `mkdir` (through the mount
    or the CLI). Files are never directory rows — they appear by matching.
 3. **Each directory carries a set of `(key,value)` pairs.** A freshly
-   `mkdir`'d directory has an **empty** set, and the empty set is a subset
-   of everything, so an empty-filter directory (e.g. a view root) matches
-   **every** object.
+   `mkdir`'d directory has no user pairs, only its identity pair (§3.5), so
+   it lists exactly the objects that were put in it and nothing else. This
+   holds for a view's root too.
 4. **Matching is superset with AND semantics.** A file appears in `D` iff
    its properties ⊇ `D`'s effective set. Properties are **multi-valued**:
    a directory pair `author=blake` requires the object have that specific
@@ -242,7 +245,7 @@ CREATE INDEX view_dir_props_flow ON view_dir_props (view_name, flow);
 (the `checksum_state` column lives in `objects`); `VIEWFS_SCHEMA_VERSION`
 is `1`. Every view gets a root row `('/', '', '', 0755, …)` created in
 `vfs_view_create`, so the root always resolves and `ls /mnt` works on a
-brand-new view (it shows every object, since root's effective set is empty).
+brand-new view (it is empty: nothing has been put in the root yet).
 
 Design choices worth flagging:
 
@@ -282,10 +285,49 @@ SELECT op.object_id
 HAVING count(*) = n;          -- has every required pair
 ```
 
-`n = 0` (empty effective set) short-circuits to "all objects". This is the
-single hot query of the system; `object_props_kv` makes the join an index
-scan. The daemon may cache effective sets per directory, invalidated by
+`n = 0` (empty effective set) short-circuits to "all objects", but since
+every directory has its identity pair (§3.5) `n` is always at least 1. This
+is the single hot query of the system; `object_props_kv` makes the join an
+index scan. The daemon may cache effective sets per directory, invalidated by
 NOTIFY (§5.5).
+
+### 3.5 The directory identity pair
+
+Superset matching alone makes a filterless directory match every object, so
+a tree copied into a mount would show every file in every directory. To make
+directories nest, each directory carries one extra pair:
+
+```
+key   = vfs.dir
+value = <view_name>:<dir_path>          e.g.  docs:/reports/2024
+flow  = FALSE
+```
+
+- It is an ordinary `view_dir_props` row, inserted by `insert_dir()` for
+  every directory including the root. Because it is part of the effective
+  set, the existing machinery does the rest: `create`, `symlink`,
+  `object import --into` and the destination side of `rename` copy it to the
+  object, and the source side of `rename` removes it.
+- It does **not** flow, so a file is listed in its own directory and not in
+  ancestors or descendants. The view name in the value keeps same-path
+  directories in different views apart.
+- An object may hold several identity pairs (the key is multi-valued like any
+  other): that is how one object is listed in several directories or views
+  (`object import --into A --into B`).
+- The value follows the directory. `vfs_dir_rename` rewrites it on the
+  renamed directory, its descendants, and every object holding one of those
+  values, in the same transaction. `vfs_dir_remove` and `vfs_view_delete`
+  delete the corresponding pairs from objects, so recreating a directory or
+  view of the same name does not resurrect old members.
+- Keys beginning with `vfs.` are reserved (`vfs_prop_key_reserved()`): the
+  CLI and the xattr interface hide them and refuse to set or unset them.
+  `vfs object copy` does not copy them, so a copy is placed only in its
+  destination.
+
+Consequences: an object with no identity pair is in no directory (reachable
+by id, `find`, or `object list --orphaned` if it has no properties at all);
+and adding a filter pair to a populated directory de-lists the files there
+that lack it, until they are given the pair.
 
 ---
 
@@ -455,8 +497,9 @@ directory's effective pairs. If post-commit content creation fails,
   `name` becomes the new basename; content is untouched. The file thereby
   leaves the source directory and appears in the destination.
 - **Directory move:** re-parent the `view_dirs` subtree with a prefix-rewrite
-  UPDATE, carrying its `view_dir_props`. Effective sets are always derived,
-  so nothing else needs recomputing.
+  UPDATE, carrying its `view_dir_props`, then rewrite the identity pairs of
+  the moved directories and of the objects placed in them (§3.5). Other
+  effective sets are derived, so nothing else needs recomputing.
 - Cross-view rename / `RENAME_EXCHANGE` return `EXDEV` / `EINVAL`.
 
 ### 5.10 Connection failure handling
@@ -523,7 +566,8 @@ points:
   path/name resolved against the cwd. `prop` decides file-vs-directory from
   what the target names. `--flow`/`--effective` apply only to directories.
 - `object import --into VIEW:DIR` assigns `effective(V,DIR)`'s pairs to the
-  imported object (so it appears in `DIR`); `--name` overrides the basename.
+  imported object (so it appears in `DIR`); it may be repeated to place the
+  object in several directories. `--name` overrides the basename.
   Content is copied into `objects/<aa>/<id>` via `tmp/` + atomic `rename`; a
   metadata-insert failure after the write unlinks the content to avoid an
   orphan.
@@ -541,18 +585,21 @@ points:
 Per spec §8.3 the README declares the model. **ViewFS uses dynamic,
 property-driven membership:** a directory's contents are computed live by
 the superset query of §3.4 against the directory's effective filter — no
-stored placements, no batch materialization step. A directory *is* a saved
-query; this is a strict generalization of attribute-based views.
+placement table, no batch materialization step. A directory is a saved query
+whose filter always includes its own identity pair (§3.5), so the query
+returns the objects put in that directory that also satisfy its other pairs.
 
 ### 7.1 Risks and trade-offs
 
 | Risk | Mitigation |
 |---|---|
 | Membership query cost on large stores (relational division per readdir) | `object_props_kv` index + `HAVING count(*)=n`; daemon may cache effective sets per directory, invalidated by NOTIFY. |
-| An empty-filter directory dumps the whole object table into one `ls` | Documented and intentional (the root behaves this way); `vfs dir ls` warns when `n=0`. |
+| A filterless directory would match the whole object table | The identity pair (§3.5) gives every directory at least one required pair. |
+| Adding a filter pair to a populated directory hides files lacking it | Documented; the objects survive and reappear when given the pair. Set filters before filling a directory. |
+| An existing object cannot be added to a second directory after the fact | `object import --into` (repeatable) at import time, or `object copy` for a second object; there is no "link" command yet. |
 | Name collisions among many matching objects | D2 id-suffixing; `vfs object name` to rename; collisions logged under `--verbose`. |
 | Through-the-mount `cp` cannot retain the source's extra props | D4: `vfs object copy` is the lossless path; the mount `cp` limitation is documented. |
-| `mv`/property edits making a file (dis)appear from unrelated directories | Inherent to a global-by-property model; the set that changes is exactly the objects matching the edited pairs. |
+| Property edits making a file disappear from a directory it was put in | Inherent to filtering by property; only directories holding the object's identity pair are affected. |
 
 ---
 
@@ -626,9 +673,9 @@ with a `~<idprefix>` suffix (D2) resolves back to its object.
   `--log-file PATH`.
 - All path-resolution rejections log the input path and the rule that
   fired.
-- `vfs check` runs three phases:
-  1. **DB integrity** — propertyless objects and objects matching no
-     directory (informational orphans), directory-tree sanity (every
+- `vfs check` runs four phases (the fourth reports checksum coverage):
+  1. **DB integrity** — propertyless objects (informational orphans; they
+     are in no directory), directory-tree sanity (every
      `view_dirs` row reachable from its root; consistent `name`/
      `parent_path`), and orphan `object_props` rows.
   2. **Content↔object** — every file object has a content file of the
@@ -646,9 +693,10 @@ with a `~<idprefix>` suffix (D2) resolves back to its object.
 Two tiers:
 
 1. **Unit tests** (libviewfs, exercised by a small C test harness):
-   canonicalizer rules, schema migrations, property CRUD, the `effective()`
-   walk (independent vs. flowed), superset membership matching, orphan
-   detection, and prefix resolution.
+   canonicalizer rules, schema migrations, property CRUD, the directory
+   identity pair (§3.5), the `effective()` walk (independent vs. flowed),
+   superset membership matching, directory rename, orphan detection, and
+   prefix resolution.
 2. **Integration tests** (`tests/integration/*.bats` or shell scripts):
    real FUSE mounts in a `$STORE` under `mktemp -d`, exercising every
    numbered test from spec §17. Teardown always runs `fusermount3 -u` and

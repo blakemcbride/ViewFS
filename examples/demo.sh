@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ViewFS demonstration — the property-driven view model.
 #
-# A directory carries a set of property/value pairs; a file (object) appears
-# in a directory exactly when the object's properties are a SUPERSET of the
-# directory's effective set (its own pairs plus any ancestor pair marked to
-# "flow" down). Nothing records where a file lives — membership is computed.
+# A directory carries a set of property/value pairs. A file (object) appears
+# in a directory when it was placed there AND its properties are a SUPERSET of
+# the directory's effective set (its own pairs plus any ancestor pair marked
+# to "flow" down). A file placed in a directory is given that set, and one
+# object can be placed in several directories, in several views.
 #
 # Without arguments, the script pauses between steps so a human can read the
 # output. Pass --unattended (or -u) to run straight through (used by CI).
@@ -77,7 +78,7 @@ pause
 step "Step 2: create a view and a directory tree of property filters"
 run "$VFS" view create docs 'document library'
 note ""
-note "Each directory below is just a FILTER. Nothing is placed in them yet."
+note "Each directory below carries a FILTER. Nothing is placed in them yet."
 run "$VFS" dir mkdir docs /by-author
 run "$VFS" dir mkdir docs /by-author/blake
 run "$VFS" prop set author=blake docs:/by-author/blake
@@ -97,24 +98,32 @@ echo 'design notes'        > /tmp/demo-design.txt
 echo 'blake 2024 report'   > /tmp/demo-annual.txt
 run "$VFS" object import /tmp/demo-q3.txt     --into docs:/reports
 run "$VFS" object import /tmp/demo-design.txt --into docs:/by-author/blake
-# A file that satisfies BOTH the report-tree filter and the author filter:
-ANNUAL=$("$VFS" object import /tmp/demo-annual.txt | awk '{print $1}')
-run "$VFS" prop set kind=report "$ANNUAL"
-run "$VFS" prop set year=2024 "$ANNUAL"
-run "$VFS" prop set author=blake "$ANNUAL"
+note ""
+note "One file placed in TWO directories at once (repeat --into):"
+run "$VFS" object import /tmp/demo-annual.txt \
+    --into docs:/reports/2024 --into docs:/by-author/blake
+ANNUAL=$("$VFS" object id docs /reports/2024/demo-annual.txt)
+note "it gained every pair of both directories' effective filters:"
+run "$VFS" prop list "$ANNUAL"
 pause
 
-step "Step 4: membership is COMPUTED from those properties"
-note "/reports  (kind=report)  ->  q3 and the annual report:"
+step "Step 4: each directory lists what was placed in it"
+note "/reports  ->  q3 only (the annual report was placed in the child):"
 run "$VFS" dir ls docs /reports
 note ""
-note "/reports/2024  (kind=report AND year=2024)  ->  only the annual report:"
+note "/reports/2024  ->  the annual report:"
 run "$VFS" dir ls docs /reports/2024
 note ""
-note "/by-author/blake  (author=blake)  ->  design notes and the annual report:"
+note "/by-author/blake  ->  design notes and the annual report:"
 run "$VFS" dir ls docs /by-author/blake
 note ""
-note "The annual report appears in THREE directories at once — no copies."
+note "The annual report appears in TWO directories at once — no copies."
+note ""
+note "A filter still has to be satisfied. Drop author=blake from the annual"
+note "report and it leaves /by-author/blake (the object itself survives):"
+run "$VFS" prop unset author=blake "$ANNUAL"
+run "$VFS" dir ls docs /by-author/blake
+run "$VFS" prop set author=blake "$ANNUAL"
 pause
 
 step "Step 5: find objects by property (AND across pairs)"
@@ -124,7 +133,7 @@ pause
 step "Step 6: mount the view and browse it like a normal filesystem"
 run "$VFS" mount docs "$MNT_BASE/docs"
 sleep 0.3
-note "the view root has an empty filter, so it lists every object:"
+note "the view root lists its directories; no file was placed in it:"
 run ls "$MNT_BASE/docs"
 note ""
 note "/reports/2024 through the kernel:"
@@ -140,20 +149,25 @@ note "the new object automatically gained the directory's properties:"
 run "$VFS" prop list "$NEW"
 pause
 
-step "Step 8: a SECOND view re-filters the very same objects"
+step "Step 8: a SECOND view shares the very same object"
 run "$VFS" view create archive 'everything from 2024'
 run "$VFS" dir mkdir archive /2024
 run "$VFS" prop set year=2024 archive:/2024
+echo 'year-end summary' > /tmp/demo-summary.txt
+note "one import, placed in a directory of each view:"
+run "$VFS" object import /tmp/demo-summary.txt \
+    --into docs:/reports/2024 --into archive:/2024
 run "$VFS" mount archive "$MNT_BASE/archive"
 sleep 0.3
-note "archive:/2024 (year=2024) surfaces the annual report — same object,"
-note "no placement, just a different filter over shared properties:"
 run ls "$MNT_BASE/archive/2024"
+note "write through one view, read through the other — it is one object:"
+echo 'EDITED VIA ARCHIVE' > "$MNT_BASE/archive/2024/demo-summary.txt"
+run cat "$MNT_BASE/docs/reports/2024/demo-summary.txt"
 pause
 
 step "Step 9: unmount, remount — everything persists"
-"$VFS" unmount "$MNT_BASE/docs"
-"$VFS" unmount "$MNT_BASE/archive"
+"$VFS" umount "$MNT_BASE/docs"
+"$VFS" umount "$MNT_BASE/archive"
 sleep 0.3
 "$VFS" mount docs    "$MNT_BASE/docs"
 "$VFS" mount archive "$MNT_BASE/archive"

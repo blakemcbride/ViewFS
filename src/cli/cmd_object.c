@@ -166,10 +166,13 @@ static int sub_name(int argc, char **argv, vfs_store *s) {
 struct copyprops_ctx { vfs_store *s; const vfs_object_id *dst; int failed; };
 static void copyprop_cb(const vfs_prop_row *p, void *ud) {
     struct copyprops_ctx *c = ud;
+    /* Reserved pairs (the directory identity) are not copied: the copy is
+     * placed only in the destination directory, not beside the original. */
+    if (vfs_prop_key_reserved(p->key)) return;
     if (vfs_object_prop_add(c->s, c->dst, p->key, p->value) != VFS_OK) c->failed++;
 }
 
-/* D4 copy: duplicate content into a new object, keep the source's
+/* D4 copy: duplicate content into a new object, keep the source's (user)
  * properties, and additionally gain VIEW:DIR's effective property pairs. */
 static int sub_copy(int argc, char **argv, vfs_store *s) {
     if (argc != 5) return usage();

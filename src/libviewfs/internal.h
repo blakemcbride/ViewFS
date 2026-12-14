@@ -8,6 +8,24 @@
 
 #define VFS_DEFAULT_SCHEMA "viewfs"
 #define VFS_SHARD_DEPTH    1
+
+/* Reserved property-key namespace. Keys beginning with "vfs." are managed by
+ * the system and rejected from user set/unset paths (CLI + xattr). The dot
+ * cannot appear in a user key created via the CLI's VIEW:DIR forms, but the
+ * xattr path and bare `prop set` accept arbitrary keys, so the guard is
+ * enforced explicitly. See vfs_prop_key_reserved(). */
+#define VFS_PROP_RESERVED_PREFIX "vfs."
+/* Per-directory identity pair: every directory carries (VFS_DIR_IDENTITY_KEY,
+ * "<view_name>:<dir_path>") with flow=FALSE. Membership is "object props
+ * superset of the dir's effective filter", so this unique, non-flowing pair is
+ * what lets a copied tree nest: a file created in a directory inherits the
+ * pair (via apply_dir_props) and so matches only that directory, not its
+ * ancestors or siblings, nor a same-named directory in another view. The
+ * value must track the directory: it is inserted in insert_dir(), rewritten
+ * (on the directory and on the objects placed in it) by vfs_dir_rename(), and
+ * removed from objects by vfs_dir_remove() / vfs_view_delete(). A file move
+ * swaps it like any other pair (op_rename). */
+#define VFS_DIR_IDENTITY_KEY     "vfs.dir"
 #define VFS_LASTERR_LEN    1024
 #define VFS_CONFIG_FILE    "config.toml"
 #define VFS_OBJECTS_DIR    "objects"

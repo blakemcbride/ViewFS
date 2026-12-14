@@ -53,10 +53,12 @@ static int usage(void) { print_usage(stderr); return 2; }
 
 static void print_oprop(const vfs_prop_row *p, void *ud) {
     (void)ud;
+    if (vfs_prop_key_reserved(p->key)) return;   /* internal; hidden */
     printf("  %-24s %s\n", p->key, p->value);
 }
 static void print_dprop(const vfs_dirprop_row *p, void *ud) {
     int *effective = ud;
+    if (vfs_prop_key_reserved(p->key)) return;   /* internal; hidden */
     if (*effective)
         printf("  %-20s %-20s %s  [from %s]\n", p->key, p->value,
                p->flow ? "flow" : "    ", p->source_dir);
@@ -154,6 +156,10 @@ int cmd_prop(int argc, char **argv) {
         }
         *eq = '\0';
         const char *key = spec, *val = eq + 1;
+        if (vfs_prop_key_reserved(key)) {
+            fprintf(stderr, "vfs: '%s' is a reserved key and cannot be set\n", key);
+            free(spec); rc = 2; goto done;
+        }
         int ntgt = argc - 4, count = ntgt > 0 ? ntgt : 1;
         rc = 0;
         for (int i = 0; i < count; i++) {
@@ -183,6 +189,10 @@ int cmd_prop(int argc, char **argv) {
         const char *val = NULL;
         if (eq) { *eq = '\0'; val = eq + 1; }
         const char *key = spec;
+        if (vfs_prop_key_reserved(key)) {
+            fprintf(stderr, "vfs: '%s' is a reserved key and cannot be unset\n", key);
+            free(spec); rc = 2; goto done;
+        }
         int ntgt = argc - 4, count = ntgt > 0 ? ntgt : 1;
         rc = 0;
         for (int i = 0; i < count; i++) {

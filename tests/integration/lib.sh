@@ -89,7 +89,7 @@ mount_view() {
 
 unmount_view() {
   local mountpoint=$1
-  "$VFS" unmount "$mountpoint" >/dev/null 2>&1 \
+  "$VFS" umount "$mountpoint" >/dev/null 2>&1 \
     || fusermount3 -u "$mountpoint" >/dev/null 2>&1 \
     || true
   # Poll for up to 10 seconds. The actual unmount usually completes in

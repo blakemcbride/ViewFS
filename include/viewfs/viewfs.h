@@ -343,6 +343,12 @@ typedef struct {
 
 typedef void (*vfs_prop_cb)(const vfs_prop_row *row, void *ud);
 
+/* True if `key` is in the system-reserved namespace (currently the "vfs."
+ * prefix, e.g. the per-directory identity pair). Reserved keys are managed
+ * automatically and must be rejected from user set/unset entry points so the
+ * membership machinery cannot be corrupted by hand. */
+int vfs_prop_key_reserved(const char *key);
+
 /* Add one (key,value). Idempotent: re-adding an existing pair is a no-op. */
 vfs_error vfs_object_prop_add(vfs_store *s, const vfs_object_id *id,
                               const char *key, const char *value);

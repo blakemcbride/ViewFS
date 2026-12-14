@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D2: two objects with the SAME display name both match one directory.
+# D2: two objects with the SAME display name are both in one directory.
 # Through the mount they are individually addressable via a "name~idprefix"
 # suffix; each resolves back to the right object.
 source "$(dirname "$0")/lib.sh"
@@ -9,14 +9,12 @@ init_store
 "$VFS" dir mkdir v /d >/dev/null
 "$VFS" prop set k=val v:/d >/dev/null
 
-# Two distinct objects, identical name, both matching /d.
+# Two distinct objects, identical name, both placed in /d.
 printf 'AAA\n' > "$STORE/a"; printf 'BBB\n' > "$STORE/b"
-ida=$("$VFS" object import "$STORE/a" | awk '{print $1}')
-idb=$("$VFS" object import "$STORE/b" | awk '{print $1}')
+ida=$("$VFS" object import "$STORE/a" --into v:/d | awk 'END{print $1}')
+idb=$("$VFS" object import "$STORE/b" --into v:/d | awk 'END{print $1}')
 "$VFS" object name "$ida" report.txt >/dev/null
 "$VFS" object name "$idb" report.txt >/dev/null
-"$VFS" prop set k=val "$ida" >/dev/null
-"$VFS" prop set k=val "$idb" >/dev/null
 
 mount_view v "$MNT/v"
 
@@ -33,9 +31,8 @@ assert_contains "$got" "BBB" "other entry yields BBB"
 
 # A bare, uniquely-named sibling is still shown without a suffix.
 printf 'solo\n' > "$STORE/c"
-cid=$("$VFS" object import "$STORE/c" | awk '{print $1}')
+cid=$("$VFS" object import "$STORE/c" --into v:/d | awk 'END{print $1}')
 "$VFS" object name "$cid" unique.txt >/dev/null
-"$VFS" prop set k=val "$cid" >/dev/null
 sleep 0.2   # let the NOTIFY-driven cache invalidation land
 assert_contains "$(ls "$MNT/v/d")" "unique.txt" "uniquely-named file shown bare"
 assert_eq "$(cat "$MNT/v/d/unique.txt")" "solo" "bare name cats correctly"
