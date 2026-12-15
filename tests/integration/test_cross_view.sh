@@ -50,6 +50,23 @@ assert_not_contains "$("$VFS" dir ls beta /2024)" "u.txt" "no year yet: not in b
 assert_contains     "$("$VFS" dir ls beta /2024)" "u.txt" "year set: appears in beta"
 assert_not_contains "$("$VFS" dir ls alpha /)" "u.txt" "unfiltered root does not collect it"
 
+# import --prop sets attributes in the same step (repeatable, multi-valued).
+echo "withprops" > "$STORE/w.txt"
+wid=$("$VFS" object import "$STORE/w.txt" --prop author=blake --prop year=2024 \
+        --prop tag=a --prop tag=b | awk '{print $1}')
+wprops=$("$VFS" prop list "$wid")
+assert_contains "$wprops" "author" "import --prop set author"
+assert_contains "$wprops" "year"   "import --prop set year"
+assert_eq "$(echo "$wprops" | grep -c 'tag ')" "2" "import --prop keeps both values of one key"
+assert_contains "$("$VFS" dir ls alpha /by-author/blake)" "w.txt" "import --prop: appears in alpha"
+assert_contains "$("$VFS" dir ls beta /2024)"             "w.txt" "import --prop: appears in beta"
+"$VFS" object delete "$wid" >/dev/null
+# A malformed or reserved --prop imports nothing.
+before=$("$VFS" object list | wc -l)
+expect_failure "$VFS" object import "$STORE/w.txt" --prop novalue
+expect_failure "$VFS" object import "$STORE/w.txt" --prop vfs.dir=alpha:/
+assert_eq "$("$VFS" object list | wc -l)" "$before" "rejected --prop imported nothing"
+
 # A directory created AFTER the objects exist collects them just the same.
 "$VFS" dir mkdir alpha /both >/dev/null
 "$VFS" prop set author=blake alpha:/both >/dev/null

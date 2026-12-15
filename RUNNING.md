@@ -414,9 +414,15 @@ ls ~/mnt/writing/drafts
 ch1.txt  ch2.txt
 ```
 
+Import and describe in one step with `--prop KEY=VALUE` (repeatable):
+
+```sh
+vfs object import /tmp/ch4.txt --prop author=blake --prop status=draft
+```
+
 `vfs object import` also takes `--into VIEW:DIR` (repeatable), which
-gives the new object that directory's pairs in the same step, and
-`--name NAME` to set a display name other than the file's basename.
+gives the new object that directory's pairs, and `--name NAME` to set
+a display name other than the file's basename.
 
 ---
 

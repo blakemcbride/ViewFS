@@ -8,7 +8,7 @@
 static void print_usage(FILE *out) {
     fprintf(out,
 "Usage: vfs object <subcommand> [args]\n"
-"  object import HOST_PATH [--name NAME] [--into VIEW:DIR]...\n"
+"  object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
 "  object show ID|PREFIX\n"
 "  object name ID|PREFIX [NEWNAME]\n"
 "  object copy ID|PREFIX VIEW:DIR\n"
@@ -75,13 +75,53 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
         }
         intos[nintos++] = t;
     }
-    if (argc != 4) return usage();
+    /* --prop KEY=VALUE (repeatable): attributes to set on the new object.
+     * Validated up front so a bad flag imports nothing. */
+    char *props[64] = { NULL };
+    int nprops = 0;
+    for (;;) {
+        const char *t = cli_take_flag(&argc, argv, "--prop", 0);
+        if (!t) break;
+        const char *eq = strchr(t, '=');
+        int bad = 0;
+        if (!eq || eq == t) {
+            fprintf(stderr, "vfs: --prop expects KEY=VALUE (got '%s')\n", t);
+            bad = 1;
+        } else if (nprops >= 64) {
+            fprintf(stderr, "vfs: too many --prop flags (max 64)\n");
+            bad = 1;
+        } else if (!(props[nprops] = strdup(t))) {
+            fprintf(stderr, "vfs: out of memory\n");
+            bad = 1;
+        } else {
+            props[nprops][eq - t] = '\0';          /* "KEY\0VALUE" */
+            if (vfs_prop_key_reserved(props[nprops])) {
+                fprintf(stderr, "vfs: '%s' is a reserved key and cannot be set\n",
+                        props[nprops]);
+                free(props[nprops]);
+                bad = 1;
+            } else {
+                nprops++;
+            }
+        }
+        if (bad) {
+            for (int i = 0; i < nprops; i++) free(props[i]);
+            return 2;
+        }
+    }
+    if (argc != 4) {
+        for (int i = 0; i < nprops; i++) free(props[i]);
+        return usage();
+    }
     const char *host_path = argv[3];
     const char *name = name_flag ? name_flag : basename_of(host_path);
 
     vfs_object_id id;
     vfs_error rc = vfs_object_id_generate(&id);
-    if (rc != VFS_OK) return cli_perror(s, rc, "object import");
+    if (rc != VFS_OK) {
+        for (int i = 0; i < nprops; i++) free(props[i]);
+        return cli_perror(s, rc, "object import");
+    }
 
     int64_t size = 0, mt = 0;
     int mode = 0644;
@@ -90,7 +130,10 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
     size_t checksum_state_len = 0;
     rc = vfs_content_import_host(s, host_path, &id, &size, &mode, &mt,
                                  checksum_hex, checksum_state, &checksum_state_len);
-    if (rc != VFS_OK) return cli_perror(s, rc, "object import");
+    if (rc != VFS_OK) {
+        for (int i = 0; i < nprops; i++) free(props[i]);
+        return cli_perror(s, rc, "object import");
+    }
 
     int64_t now = vfs_now_ns();
     if (!mt) mt = now;
@@ -100,7 +143,20 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
                                     now, mt, now, host_path);
     if (rc != VFS_OK) {
         vfs_content_unlink(s, &id);
+        for (int i = 0; i < nprops; i++) free(props[i]);
         return cli_perror(s, rc, "object import");
+    }
+
+    int prop_failed = 0;
+    for (int i = 0; i < nprops; i++) {
+        const char *key = props[i], *val = key + strlen(key) + 1;
+        rc = vfs_object_prop_add(s, &id, key, val);
+        if (rc != VFS_OK) {
+            fprintf(stderr, "vfs: --prop %s=%s: %s (%s)\n", key, val,
+                    vfs_error_str(rc), vfs_store_last_error(s));
+            prop_failed = 1;
+        }
+        free(props[i]);
     }
 
     for (int i = 0; i < nintos; i++) {
@@ -118,7 +174,7 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
             printf("  -> %s:%s (gained dir properties)\n", view, dir);
     }
     printf("%s  imported from %s as '%s'\n", id.hex, host_path, name);
-    return 0;
+    return prop_failed ? 1 : 0;
 }
 
 static int sub_show(int argc, char **argv, vfs_store *s) {

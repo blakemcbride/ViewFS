@@ -559,7 +559,7 @@ vfs prop unset  KEY[=VALUE] [TARGET...]
 vfs prop list   [TARGET...] [--effective]
 vfs find --prop KEY[=VALUE] [--prop KEY[=VALUE]]...   # AND across pairs
 
-vfs object import HOST_PATH [--name NAME] [--into VIEW:DIR]...
+vfs object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...
 vfs object show ID|PREFIX
 vfs object name ID|PREFIX [NEWNAME]           # get/set the intrinsic name
 vfs object copy ID|PREFIX VIEW:DIR            # D4 lossless copy
@@ -582,6 +582,8 @@ points:
 - `TARGET` is an object id/prefix, a `VIEW:DIR`, or — inside a mount — a
   path/name resolved against the cwd. `prop` decides file-vs-directory from
   what the target names. `--flow`/`--effective` apply only to directories.
+- `object import --prop KEY=VALUE` (repeatable) sets properties on the new
+  object directly; a malformed or reserved `--prop` imports nothing.
 - `object import --into VIEW:DIR` assigns `effective(V,DIR)`'s pairs to the
   imported object (so it appears in `DIR`); it may be repeated to place the
   object in several directories. `--name` overrides the basename.

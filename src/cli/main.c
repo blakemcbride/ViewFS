@@ -27,7 +27,7 @@ static void print_usage(FILE *out) {
 "  dir ls [[VIEW] DIR]              list computed contents (dirs + files)\n"
 "\n"
 "Objects:\n"
-"  object import HOST_PATH [--name NAME] [--into VIEW:DIR]...\n"
+"  object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
 "  object show ID|PREFIX\n"
 "  object name ID|PREFIX [NEWNAME]\n"
 "  object copy ID|PREFIX VIEW:DIR\n"

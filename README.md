@@ -274,8 +274,10 @@ echo 'Q3 revenue' > /tmp/q3.txt
 `object import` copies content into `$STORE/objects/<aa>/<id>` via `tmp/` +
 atomic `rename` and inserts the object row; `--into VIEW:DIR` then assigns
 that directory's effective pairs so the object appears there, and may be
-repeated. Without `--into` the object simply joins the pool: give it
-properties and it appears in every filtered directory they satisfy. Object
+repeated. `--prop KEY=VALUE` (also repeatable) sets properties directly, with
+no directory involved: `./vfs object import q3.txt --prop kind=report --prop
+year=2024`. With neither, the object simply joins the pool: give it
+properties later and it appears in every filtered directory they satisfy. Object
 IDs are 32 hex characters; the CLI accepts any unambiguous prefix.
 
 `vfs object copy <id> VIEW:DIR` duplicates an object's content into a new
