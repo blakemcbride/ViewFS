@@ -8,14 +8,20 @@
 static void print_usage(FILE *out) {
     fprintf(out,
 "Usage: vfs object <subcommand> [args]\n"
-"  object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
-"  object show ID|PREFIX\n"
+"  object import HOST_PATH... [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
+"  object show ID|PREFIX...\n"
 "  object name ID|PREFIX [NEWNAME]\n"
-"  object copy ID|PREFIX VIEW:DIR\n"
+"  object copy ID|PREFIX... VIEW:DIR\n"
 "  object id VIEW VIEW_PATH\n"
 "  object list [--orphaned]\n"
-"  object delete ID|PREFIX\n"
-"  object delete --orphaned [--dry-run]\n");
+"  object delete ID|PREFIX...\n"
+"  object delete --orphaned [--dry-run]\n"
+"\n"
+"  @FILE reads a list from FILE (@- = standard input):\n"
+"    in place of ids          ids separated by spaces or newlines\n"
+"    import @FILE             host paths to import, one per line\n"
+"    --prop @FILE             KEY=VALUE attributes, one per line\n"
+"  Blank lines and lines starting with # are ignored.\n");
 }
 static int usage(void) { print_usage(stderr); return 2; }
 
@@ -62,66 +68,12 @@ static vfs_error assign_dir_props(vfs_store *s, const vfs_object_id *id,
     return c.failed ? VFS_ERR_DB : VFS_OK;
 }
 
-static int sub_import(int argc, char **argv, vfs_store *s) {
-    const char *name_flag = cli_take_flag(&argc, argv, "--name", 0);
-    const char *intos[16] = { NULL };
-    int nintos = 0;
-    for (;;) {
-        const char *t = cli_take_flag(&argc, argv, "--into", 0);
-        if (!t) break;
-        if (nintos >= 16) {
-            fprintf(stderr, "vfs: too many --into flags (max 16)\n");
-            return 2;
-        }
-        intos[nintos++] = t;
-    }
-    /* --prop KEY=VALUE (repeatable): attributes to set on the new object.
-     * Validated up front so a bad flag imports nothing. */
-    char *props[64] = { NULL };
-    int nprops = 0;
-    for (;;) {
-        const char *t = cli_take_flag(&argc, argv, "--prop", 0);
-        if (!t) break;
-        const char *eq = strchr(t, '=');
-        int bad = 0;
-        if (!eq || eq == t) {
-            fprintf(stderr, "vfs: --prop expects KEY=VALUE (got '%s')\n", t);
-            bad = 1;
-        } else if (nprops >= 64) {
-            fprintf(stderr, "vfs: too many --prop flags (max 64)\n");
-            bad = 1;
-        } else if (!(props[nprops] = strdup(t))) {
-            fprintf(stderr, "vfs: out of memory\n");
-            bad = 1;
-        } else {
-            props[nprops][eq - t] = '\0';          /* "KEY\0VALUE" */
-            if (vfs_prop_key_reserved(props[nprops])) {
-                fprintf(stderr, "vfs: '%s' is a reserved key and cannot be set\n",
-                        props[nprops]);
-                free(props[nprops]);
-                bad = 1;
-            } else {
-                nprops++;
-            }
-        }
-        if (bad) {
-            for (int i = 0; i < nprops; i++) free(props[i]);
-            return 2;
-        }
-    }
-    if (argc != 4) {
-        for (int i = 0; i < nprops; i++) free(props[i]);
-        return usage();
-    }
-    const char *host_path = argv[3];
-    const char *name = name_flag ? name_flag : basename_of(host_path);
-
+/* Import one host file. props holds "KEY=VALUE" strings (already checked). */
+static int import_one(vfs_store *s, const char *host_path, const char *name,
+                      const cli_strlist *props, const char **intos, int nintos) {
     vfs_object_id id;
     vfs_error rc = vfs_object_id_generate(&id);
-    if (rc != VFS_OK) {
-        for (int i = 0; i < nprops; i++) free(props[i]);
-        return cli_perror(s, rc, "object import");
-    }
+    if (rc != VFS_OK) return cli_perror(s, rc, "object import");
 
     int64_t size = 0, mt = 0;
     int mode = 0644;
@@ -130,10 +82,7 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
     size_t checksum_state_len = 0;
     rc = vfs_content_import_host(s, host_path, &id, &size, &mode, &mt,
                                  checksum_hex, checksum_state, &checksum_state_len);
-    if (rc != VFS_OK) {
-        for (int i = 0; i < nprops; i++) free(props[i]);
-        return cli_perror(s, rc, "object import");
-    }
+    if (rc != VFS_OK) return cli_perror(s, rc, "object import");
 
     int64_t now = vfs_now_ns();
     if (!mt) mt = now;
@@ -143,20 +92,22 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
                                     now, mt, now, host_path);
     if (rc != VFS_OK) {
         vfs_content_unlink(s, &id);
-        for (int i = 0; i < nprops; i++) free(props[i]);
         return cli_perror(s, rc, "object import");
     }
 
-    int prop_failed = 0;
-    for (int i = 0; i < nprops; i++) {
-        const char *key = props[i], *val = key + strlen(key) + 1;
-        rc = vfs_object_prop_add(s, &id, key, val);
+    int failed = 0;
+    for (int i = 0; i < props->n; i++) {
+        char *kv = strdup(props->v[i]);
+        if (!kv) { fprintf(stderr, "vfs: out of memory\n"); failed = 1; break; }
+        char *eq = strchr(kv, '=');
+        *eq = '\0';
+        rc = vfs_object_prop_add(s, &id, kv, eq + 1);
         if (rc != VFS_OK) {
-            fprintf(stderr, "vfs: --prop %s=%s: %s (%s)\n", key, val,
+            fprintf(stderr, "vfs: --prop %s: %s (%s)\n", props->v[i],
                     vfs_error_str(rc), vfs_store_last_error(s));
-            prop_failed = 1;
+            failed = 1;
         }
-        free(props[i]);
+        free(kv);
     }
 
     for (int i = 0; i < nintos; i++) {
@@ -174,13 +125,78 @@ static int sub_import(int argc, char **argv, vfs_store *s) {
             printf("  -> %s:%s (gained dir properties)\n", view, dir);
     }
     printf("%s  imported from %s as '%s'\n", id.hex, host_path, name);
-    return prop_failed ? 1 : 0;
+    return failed;
 }
 
-static int sub_show(int argc, char **argv, vfs_store *s) {
-    if (argc != 4) return usage();
+/* object import HOST_PATH... [--name NAME] [--prop KEY=VALUE]... [--into V:D]...
+ * HOST_PATH and the --prop value may each be @FILE (one entry per line). */
+static int sub_import(int argc, char **argv, vfs_store *s) {
+    const char *name_flag = cli_take_flag(&argc, argv, "--name", 0);
+    const char *intos[16] = { NULL };
+    int nintos = 0;
+    for (;;) {
+        const char *t = cli_take_flag(&argc, argv, "--into", 0);
+        if (!t) break;
+        if (nintos >= 16) {
+            fprintf(stderr, "vfs: too many --into flags (max 16)\n");
+            return 2;
+        }
+        intos[nintos++] = t;
+    }
+
+    cli_strlist props = { 0 }, paths = { 0 };
+    int ret = 2;
+
+    /* --prop KEY=VALUE | @FILE (repeatable). Everything is validated before
+     * anything is imported, so a bad flag or list imports nothing. */
+    for (;;) {
+        const char *t = cli_take_flag(&argc, argv, "--prop", 0);
+        if (!t) break;
+        if (cli_add_arg_or_file(&props, t, "attribute") != 0) goto out;
+    }
+    for (int i = 0; i < props.n; i++) {
+        const char *kv = props.v[i];
+        const char *eq = strchr(kv, '=');
+        if (!eq || eq == kv) {
+            fprintf(stderr, "vfs: --prop expects KEY=VALUE (got '%s')\n", kv);
+            goto out;
+        }
+        if (vfs_prop_key_reserved(kv)) {
+            fprintf(stderr, "vfs: '%.*s' is a reserved key and cannot be set\n",
+                    (int)(eq - kv), kv);
+            goto out;
+        }
+    }
+
+    if (argc < 4) { ret = usage(); goto out; }
+    for (int i = 3; i < argc; i++)
+        if (cli_add_arg_or_file(&paths, argv[i], "file") != 0) goto out;
+    if (name_flag && paths.n > 1) {
+        fprintf(stderr, "vfs: --name can only be used when importing one file\n");
+        goto out;
+    }
+    for (int i = 0; i < paths.n; i++) {
+        if (access(paths.v[i], R_OK) != 0) {
+            fprintf(stderr, "vfs: cannot read '%s'%s\n", paths.v[i],
+                    paths.n > 1 ? " (nothing imported)" : "");
+            ret = 1; goto out;
+        }
+    }
+
+    ret = 0;
+    for (int i = 0; i < paths.n; i++) {
+        const char *name = name_flag ? name_flag : basename_of(paths.v[i]);
+        if (import_one(s, paths.v[i], name, &props, intos, nintos)) ret = 1;
+    }
+out:
+    cli_strlist_free(&props);
+    cli_strlist_free(&paths);
+    return ret;
+}
+
+static int show_one(vfs_store *s, const char *arg) {
     vfs_object_id id;
-    if (cli_resolve_object(s, argv[3], &id)) return 1;
+    if (cli_resolve_object(s, arg, &id)) return 1;
     vfs_object_info info;
     vfs_error rc = vfs_object_get(s, &id, &info);
     if (rc != VFS_OK) return cli_perror(s, rc, "object show");
@@ -200,6 +216,14 @@ static int sub_show(int argc, char **argv, vfs_store *s) {
     printf("  ctime_ns:    %lld\n", (long long)info.ctime_ns);
     printf("  mtime_ns:    %lld\n", (long long)info.mtime_ns);
     return 0;
+}
+
+static int sub_show(int argc, char **argv, vfs_store *s) {
+    if (argc < 4) return usage();
+    int rc = 0;
+    for (int i = 3; i < argc; i++)
+        if (show_one(s, argv[i])) rc = 1;
+    return rc;
 }
 
 static int sub_name(int argc, char **argv, vfs_store *s) {
@@ -230,13 +254,9 @@ static void copyprop_cb(const vfs_prop_row *p, void *ud) {
 
 /* D4 copy: duplicate content into a new object, keep the source's (user)
  * properties, and additionally gain VIEW:DIR's effective property pairs. */
-static int sub_copy(int argc, char **argv, vfs_store *s) {
-    if (argc != 5) return usage();
+static int copy_one(vfs_store *s, const char *arg, const char *view, const char *dir) {
     vfs_object_id src;
-    if (cli_resolve_object(s, argv[3], &src)) return 1;
-    char view[128];
-    const char *dir = NULL;
-    if (split_view_dir(argv[4], view, sizeof view, &dir) != 0) return usage();
+    if (cli_resolve_object(s, arg, &src)) return 1;
 
     vfs_object_info info;
     vfs_error rc = vfs_object_get(s, &src, &info);
@@ -278,6 +298,18 @@ static int sub_copy(int argc, char **argv, vfs_store *s) {
     if (rc != VFS_OK) return cli_perror(s, rc, "object copy");
     printf("%s  copied from %s into %s:%s\n", dst.hex, src.hex, view, dir);
     return 0;
+}
+
+/* object copy ID... VIEW:DIR -- the destination is the last argument. */
+static int sub_copy(int argc, char **argv, vfs_store *s) {
+    if (argc < 5) return usage();
+    char view[128];
+    const char *dir = NULL;
+    if (split_view_dir(argv[argc - 1], view, sizeof view, &dir) != 0) return usage();
+    int rc = 0;
+    for (int i = 3; i < argc - 1; i++)
+        if (copy_one(s, argv[i], view, dir)) rc = 1;
+    return rc;
 }
 
 static int sub_id(int argc, char **argv, vfs_store *s) {
@@ -355,13 +387,28 @@ static int sub_delete(int argc, char **argv, vfs_store *s) {
         fprintf(stderr, "vfs: --dry-run only applies with --orphaned\n");
         return 2;
     }
-    if (argc != 4) return usage();
-    vfs_object_id id;
-    if (cli_resolve_object(s, argv[3], &id)) return 1;
-    vfs_error rc = vfs_object_delete(s, &id);
-    if (rc != VFS_OK) return cli_perror(s, rc, "object delete");
-    printf("Deleted object %s\n", id.hex);
-    return 0;
+    if (argc < 4) return usage();
+    /* Resolve every id first, so a typo in the list deletes nothing. */
+    int n = argc - 3;
+    vfs_object_id *ids = malloc((size_t)n * sizeof *ids);
+    if (!ids) { fprintf(stderr, "vfs: out of memory\n"); return 1; }
+    int bad = 0;
+    for (int i = 0; i < n; i++)
+        if (cli_resolve_object(s, argv[3 + i], &ids[i])) bad = 1;
+    if (bad) {
+        if (n > 1) fprintf(stderr, "vfs: nothing deleted\n");
+        free(ids);
+        return 1;
+    }
+    int ret = 0;
+    for (int i = 0; i < n; i++) {
+        vfs_error rc = vfs_object_delete(s, &ids[i]);
+        if (rc == VFS_ERR_NOTFOUND) continue;      /* listed twice */
+        if (rc != VFS_OK) { ret = cli_perror(s, rc, "object delete"); continue; }
+        printf("Deleted object %s\n", ids[i].hex);
+    }
+    free(ids);
+    return ret;
 }
 
 int cmd_object(int argc, char **argv) {
@@ -374,6 +421,14 @@ int cmd_object(int argc, char **argv) {
     if (!s) return rc_open;
 
     int rc;
+    /* "@FILE" stands for the object ids listed in FILE wherever a list of
+     * ids is accepted. */
+    if (!strcmp(sub, "show") || !strcmp(sub, "delete") || !strcmp(sub, "copy")) {
+        if (cli_expand_id_files(&argc, &argv, 3) != 0) {
+            vfs_store_close(s);
+            return 2;
+        }
+    }
     if      (!strcmp(sub, "import")) rc = sub_import(argc, argv, s);
     else if (!strcmp(sub, "show"))   rc = sub_show  (argc, argv, s);
     else if (!strcmp(sub, "name"))   rc = sub_name  (argc, argv, s);

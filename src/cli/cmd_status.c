@@ -74,6 +74,13 @@ int cmd_status(int argc, char **argv) {
     printf("  object_props:     %lld\n",        (long long)nprops);
     printf("  content storage:  %lld file(s), %s (%lld bytes)\n",
            (long long)content_files, size_human, (long long)content_bytes);
+    {
+        int depth = vfs_store_shard_depth(s);
+        long long dirs = 1;
+        for (int i = 0; i < depth; i++) dirs *= 256;
+        printf("  shard depth:      %d (objects/ split into up to %lld director%s)\n",
+               depth, dirs, dirs == 1 ? "y" : "ies");
+    }
 
     vfs_store_close(s);
     return 0;

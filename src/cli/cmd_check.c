@@ -18,6 +18,7 @@ struct findings {
     int64_t content_missing;         /* objects with no content file */
     int64_t content_size_mismatch;   /* objects whose content size != DB size */
     int64_t content_orphan_files;    /* content files with no object row */
+    int64_t content_misplaced;       /* content files in the wrong shard dir */
     int     schema_drift;            /* 0 OK, 1 ahead, -1 behind */
     int     fixed_orphan_files;      /* --fix removals */
     /* Phase 4: checksum coverage + verification */
@@ -91,62 +92,67 @@ static void check_one_object(const vfs_object_info *o, void *ud) {
     }
 }
 
-/* Walk objects/ on disk; for each content file, check that an objects
- * row exists. Counts orphan-on-disk files and (with --fix) deletes them. */
+/* Walk objects/ on disk to any depth; for each content file, check that an
+ * objects row exists and that the file sits in the directory the store's
+ * shard depth says it should. Counts orphan-on-disk files (and, with --fix,
+ * deletes them) and misplaced files (never touched: `vfs reshard` moves
+ * them). */
+static void cross_check_dir(struct findings *f, const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char fpath[VFS_PATH_MAX];
+        int fn = snprintf(fpath, sizeof fpath, "%s/%s", dir, e->d_name);
+        if (fn < 0 || (size_t)fn >= sizeof fpath) continue;
+        struct stat st;
+        if (lstat(fpath, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { cross_check_dir(f, fpath); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+
+        if (!vfs_object_id_valid(e->d_name)) {
+            if (f->verbose)
+                fprintf(stdout, "    NOT-AN-ID: %s (ignored)\n", fpath);
+            continue;
+        }
+        vfs_object_id id;
+        memcpy(id.hex, e->d_name, sizeof id.hex);
+        id.hex[VFS_OID_HEX_LEN] = '\0';
+
+        vfs_object_info info;
+        vfs_error rc = vfs_object_get(f->store, &id, &info);
+        if (rc == VFS_ERR_NOTFOUND) {
+            f->content_orphan_files++;
+            if (f->do_fix) {
+                if (unlink(fpath) == 0) {
+                    f->fixed_orphan_files++;
+                    fprintf(stdout, "    FIXED: removed orphan file %s\n", fpath);
+                } else {
+                    fprintf(stderr, "    unlink %s failed: %s\n",
+                            fpath, strerror(errno));
+                }
+            } else if (f->verbose) {
+                fprintf(stdout, "    ORPHAN-FILE: %s\n", fpath);
+            }
+        } else if (rc == VFS_OK) {
+            char want[VFS_PATH_MAX];
+            if (vfs_content_path(f->store, &id, want, sizeof want) == VFS_OK
+                && strcmp(want, fpath) != 0) {
+                f->content_misplaced++;
+                if (f->verbose)
+                    fprintf(stdout, "    MISPLACED: %s (expected %s)\n",
+                            fpath, want);
+            }
+        }
+    }
+    closedir(d);
+}
+
 static void cross_check_disk(struct findings *f) {
     char obj_dir[VFS_PATH_MAX];
     snprintf(obj_dir, sizeof obj_dir, "%s/objects", vfs_store_path(f->store));
-    DIR *shard_dir = opendir(obj_dir);
-    if (!shard_dir) return;
-    struct dirent *shard_e;
-    while ((shard_e = readdir(shard_dir)) != NULL) {
-        if (shard_e->d_name[0] == '.') continue;
-        char inner[VFS_PATH_MAX];
-        int n = snprintf(inner, sizeof inner, "%s/%s",
-                         obj_dir, shard_e->d_name);
-        if (n < 0 || (size_t)n >= sizeof inner) continue;
-
-        DIR *d = opendir(inner);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (e->d_name[0] == '.') continue;
-            if (!vfs_object_id_valid(e->d_name)) {
-                if (f->verbose)
-                    fprintf(stdout, "    NOT-AN-ID: %s/%s (ignored)\n",
-                            inner, e->d_name);
-                continue;
-            }
-            vfs_object_id id;
-            memcpy(id.hex, e->d_name, sizeof id.hex);
-            id.hex[VFS_OID_HEX_LEN] = '\0';
-
-            vfs_object_info info;
-            vfs_error rc = vfs_object_get(f->store, &id, &info);
-            if (rc == VFS_ERR_NOTFOUND) {
-                f->content_orphan_files++;
-                char fpath[VFS_PATH_MAX];
-                int fn = snprintf(fpath, sizeof fpath, "%s/%s",
-                                  inner, e->d_name);
-                if (fn < 0 || (size_t)fn >= sizeof fpath) continue;
-                if (f->do_fix) {
-                    if (unlink(fpath) == 0) {
-                        f->fixed_orphan_files++;
-                        fprintf(stdout, "    FIXED: removed orphan file %s\n",
-                                fpath);
-                    } else {
-                        fprintf(stderr,
-                            "    unlink %s failed: %s\n",
-                            fpath, strerror(errno));
-                    }
-                } else if (f->verbose) {
-                    fprintf(stdout, "    ORPHAN-FILE: %s\n", fpath);
-                }
-            }
-        }
-        closedir(d);
-    }
-    closedir(shard_dir);
+    cross_check_dir(f, obj_dir);
 }
 
 static int phase2_content(struct findings *f) {
@@ -161,6 +167,9 @@ static int phase2_content(struct findings *f) {
     fprintf(stdout, "  content files with no object row:   %lld%s\n",
             (long long)f->content_orphan_files,
             f->do_fix ? " (removed)" : "");
+    fprintf(stdout, "  content files in the wrong directory: %lld%s\n",
+            (long long)f->content_misplaced,
+            f->content_misplaced ? "  (run `vfs reshard` to repair)" : "");
     return 0;
 }
 
@@ -350,6 +359,7 @@ int cmd_check(int argc, char **argv) {
         (f.content_missing > 0) +
         (f.content_size_mismatch > 0) +
         (f.content_orphan_files > f.fixed_orphan_files) +
+        (f.content_misplaced      > 0) +
         (f.schema_drift != 0) +
         (f.checksums_mismatch > 0);
 

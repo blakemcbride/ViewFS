@@ -61,7 +61,11 @@ Two binaries share one static library:
 Metadata lives entirely in PostgreSQL (schema `viewfs` by default). The store
 directory holds only `config.toml` (conninfo + schema name, written by
 `vfs init` and read by everything afterward) and content blobs at
-`objects/<first two hex chars>/<object_id>`.
+`objects/<aa>/<bb>/<object_id>`: one directory level per two leading hex
+chars of the id, `shard_depth` levels (default 2, stored in `config.toml`;
+a config without the key is a legacy depth-1 store). Never build a content
+path by hand — use `vfs_content_path()` / `vfs_content_path_at_depth()`.
+`vfs reshard N` converts a store; `init --reinit` must never change the depth.
 
 ### Membership is computed, never stored
 

@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,4 +247,175 @@ int cli_perror(vfs_store *s, vfs_error e, const char *context) {
     }
     fputc('\n', stderr);
     return 1;
+}
+
+/* ------------------------------------------------------------------
+ * "@FILE" id-list expansion
+ * ------------------------------------------------------------------ */
+
+struct argvec { char **v; int n, cap; };
+
+static int argvec_push(struct argvec *a, char *sv) {
+    if (a->n + 1 >= a->cap) {                 /* keep room for the NULL */
+        int ncap = a->cap ? a->cap * 2 : 32;
+        char **nv = realloc(a->v, (size_t)ncap * sizeof *nv);
+        if (!nv) return -1;
+        a->v = nv; a->cap = ncap;
+    }
+    a->v[a->n++] = sv;
+    a->v[a->n] = NULL;
+    return 0;
+}
+
+/* Read the ids in `path` ("-" = stdin) onto the end of `out`. */
+static int read_id_file(const char *path, struct argvec *out) {
+    int is_stdin = !strcmp(path, "-");
+    FILE *f = is_stdin ? stdin : fopen(path, "r");
+    const char *shown = is_stdin ? "standard input" : path;
+    if (!f) {
+        fprintf(stderr, "vfs: cannot read id list '%s'\n", path);
+        return -1;
+    }
+    char tok[128];
+    size_t len = 0;
+    int line = 1, added = 0, rc = 0, in_comment = 0;
+    for (;;) {
+        int c = fgetc(f);
+        int at_end = (c == EOF);
+        if (!at_end && in_comment && c != '\n') continue;
+        if (!at_end && !in_comment && c == '#' ) { in_comment = 1; c = ' '; }
+        if (at_end || isspace(c)) {
+            if (len > 0) {
+                tok[len] = '\0';
+                if (len > VFS_OID_HEX_LEN) {
+                    fprintf(stderr, "vfs: %s line %d: '%s' is too long to be an "
+                                    "object id\n", shown, line, tok);
+                    rc = -1; break;
+                }
+                char *copy = strdup(tok);
+                if (!copy || argvec_push(out, copy) != 0) {
+                    free(copy);
+                    fprintf(stderr, "vfs: out of memory\n");
+                    rc = -1; break;
+                }
+                added++;
+                len = 0;
+            }
+            if (at_end) break;
+            if (c == '\n') { line++; in_comment = 0; }
+            continue;
+        }
+        if (!isxdigit(c) || len + 1 >= sizeof tok) {
+            /* Collect the rest of the offending word for the message. */
+            while (len + 1 < sizeof tok && c != EOF && !isspace(c)) {
+                tok[len++] = (char)c;
+                c = fgetc(f);
+            }
+            tok[len] = '\0';
+            fprintf(stderr, "vfs: %s line %d: '%s' is not an object id "
+                            "(hex digits only)\n", shown, line, tok);
+            rc = -1; break;
+        }
+        tok[len++] = (char)c;
+    }
+    if (!is_stdin) fclose(f);
+    if (rc == 0 && added == 0) {
+        fprintf(stderr, "vfs: id list '%s' contains no ids\n", shown);
+        rc = -1;
+    }
+    return rc;
+}
+
+int cli_expand_id_files(int *argc, char ***argv, int first) {
+    int need = 0;
+    for (int i = first; i < *argc; i++)
+        if ((*argv)[i][0] == '@') { need = 1; break; }
+    if (!need) return 0;
+
+    struct argvec out = { NULL, 0, 0 };
+    for (int i = 0; i < *argc; i++) {
+        char *a = (*argv)[i];
+        if (i >= first && a[0] == '@') {
+            if (!a[1]) {
+                fprintf(stderr, "vfs: '@' must be followed by a file name "
+                                "(or '-' for standard input)\n");
+                return -1;
+            }
+            if (read_id_file(a + 1, &out) != 0) return -1;
+        } else if (argvec_push(&out, a) != 0) {
+            fprintf(stderr, "vfs: out of memory\n");
+            return -1;
+        }
+    }
+    *argc = out.n;
+    *argv = out.v;          /* lives for the rest of the (short) process */
+    return 0;
+}
+
+/* ------------------------------------------------------------------
+ * "@FILE" line lists (attributes, paths)
+ * ------------------------------------------------------------------ */
+
+int cli_strlist_add(cli_strlist *l, const char *sv) {
+    if (l->n >= l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 16;
+        char **nv = realloc(l->v, (size_t)ncap * sizeof *nv);
+        if (!nv) return -1;
+        l->v = nv; l->cap = ncap;
+    }
+    char *copy = strdup(sv);
+    if (!copy) return -1;
+    l->v[l->n++] = copy;
+    return 0;
+}
+
+void cli_strlist_free(cli_strlist *l) {
+    for (int i = 0; i < l->n; i++) free(l->v[i]);
+    free(l->v);
+    l->v = NULL; l->n = l->cap = 0;
+}
+
+int cli_add_arg_or_file(cli_strlist *l, const char *arg, const char *what) {
+    if (arg[0] != '@') {
+        if (cli_strlist_add(l, arg) != 0) {
+            fprintf(stderr, "vfs: out of memory\n");
+            return -1;
+        }
+        return 0;
+    }
+    const char *path = arg + 1;
+    if (!*path) {
+        fprintf(stderr, "vfs: '@' must be followed by a file name "
+                        "(or '-' for standard input)\n");
+        return -1;
+    }
+    int is_stdin = !strcmp(path, "-");
+    FILE *f = is_stdin ? stdin : fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "vfs: cannot read %s list '%s'\n", what, path);
+        return -1;
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    int added = 0, rc = 0;
+    while (getline(&line, &cap, f) != -1) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        size_t len = strlen(p);
+        while (len > 0 && isspace((unsigned char)p[len - 1])) p[--len] = '\0';
+        if (!*p || *p == '#') continue;
+        if (cli_strlist_add(l, p) != 0) {
+            fprintf(stderr, "vfs: out of memory\n");
+            rc = -1; break;
+        }
+        added++;
+    }
+    free(line);
+    if (!is_stdin) fclose(f);
+    if (rc == 0 && added == 0) {
+        fprintf(stderr, "vfs: %s list '%s' is empty\n", what,
+                is_stdin ? "standard input" : path);
+        rc = -1;
+    }
+    return rc;
 }

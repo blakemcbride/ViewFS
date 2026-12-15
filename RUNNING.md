@@ -84,7 +84,10 @@ Initialized ViewFS store at /home/you/tutorial-vfs
 What just happened:
 
 - A directory tree was created at `$VIEWFS_STORE` with `config.toml`,
-  `objects/`, `tmp/`, `daemons/`, and `logs/`.
+  `objects/`, `tmp/`, `daemons/`, and `logs/`. Content files are spread
+  over two levels of subdirectories under `objects/`, which is sized for
+  many millions of files (`--shard-depth N` at init, or `vfs reshard N`
+  later, changes that; see `README.md`).
 - The `viewfs` database was created if it did not exist, a PostgreSQL
   schema named `viewfs` was created in it, and the v1 schema migration
   was applied.
@@ -107,6 +110,7 @@ ViewFS store: /home/you/tutorial-vfs
   directories:      0
   object_props:     0
   content storage:  0 file(s), 0 B (0 bytes)
+  shard depth:      2 (objects/ split into up to 65536 directories)
 ```
 
 ---
@@ -190,7 +194,7 @@ hello.c
 ```
 
 Each new file became one **object** on disk (under
-`$VIEWFS_STORE/objects/<aa>/<id>`). Each `mkdir` added a plain folder to
+`$VIEWFS_STORE/objects/<aa>/<bb>/<id>`). Each `mkdir` added a plain folder to
 the view, and each file is listed in the folder it was created in.
 
 ---
@@ -583,6 +587,32 @@ vfs prop unset author "$HELLO"          # a bare KEY drops every value
 vfs prop set   author=blake "$HELLO"    # put it back
 ```
 
+Wherever a command takes several of something, `@FILE` reads the list
+from a file, and `@-` reads it from standard input. Object IDs are
+separated by spaces or newlines; attributes and paths go one per line.
+Blank lines and lines starting with `#` are ignored.
+
+```sh
+vfs find --prop author=blake | awk '{print $1}' > blake.ids
+
+cat > attributes.txt <<'END'
+reviewed=yes
+project=compiler
+END
+
+vfs prop set   @attributes.txt @blake.ids   # every attribute on every file
+vfs prop list  @blake.ids
+vfs prop unset @attributes.txt @blake.ids
+```
+
+The same works for importing: `vfs object import @paths.txt --prop
+@attributes.txt` imports every path listed and gives each the listed
+attributes (several paths may also be given directly, e.g. `*.txt`).
+`find --prop @attributes.txt` matches files having every listed pair,
+and `object show`, `object copy` and `object delete` take `@FILE` for
+their IDs. A list is checked in full first; if anything in it is wrong,
+nothing is changed.
+
 `find` queries the whole store, whatever directory the objects are in.
 Several `--prop` flags are ANDed, and a bare `KEY` matches any value:
 
@@ -657,6 +687,7 @@ vfs check
   objects with missing content file:  0
   objects with size mismatch:         0
   content files with no object row:   0
+  content files in the wrong directory: 0
 [3/3] Schema version:
   DB schema version:   1
   Binary expects:      1
@@ -679,8 +710,8 @@ touched the backing store or the database directly.
 To simulate a problem, plant a stray file under `objects/`:
 
 ```sh
-mkdir -p $VIEWFS_STORE/objects/00
-echo junk > $VIEWFS_STORE/objects/00/00000000000000000000000000000001
+mkdir -p $VIEWFS_STORE/objects/00/00
+echo junk > $VIEWFS_STORE/objects/00/00/00000000000000000000000000000001
 vfs check
 ```
 
@@ -698,7 +729,7 @@ vfs check --fix
 ```
 
 ```
-    FIXED: removed orphan file /home/you/tutorial-vfs/objects/00/00000000000000000000000000000001
+    FIXED: removed orphan file /home/you/tutorial-vfs/objects/00/00/00000000000000000000000000000001
 ```
 
 It never deletes objects or changes properties. `vfs check --verbose`

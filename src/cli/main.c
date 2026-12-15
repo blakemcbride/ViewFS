@@ -11,7 +11,8 @@ static void print_usage(FILE *out) {
 "Usage: vfs <command> [options...]\n"
 "\n"
 "Repository:\n"
-"  init [STORE_PATH] [--pg CONNINFO] [--schema NAME] [--reinit]\n"
+"  init [STORE_PATH] [--pg CONNINFO] [--schema NAME] [--reinit] [--shard-depth N]\n"
+"  reshard N                        re-split objects/ into N directory levels\n"
 "  status                           show store status\n"
 "\n"
 "Views:\n"
@@ -27,13 +28,13 @@ static void print_usage(FILE *out) {
 "  dir ls [[VIEW] DIR]              list computed contents (dirs + files)\n"
 "\n"
 "Objects:\n"
-"  object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
-"  object show ID|PREFIX\n"
+"  object import HOST_PATH... [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...\n"
+"  object show ID|PREFIX...\n"
 "  object name ID|PREFIX [NEWNAME]\n"
-"  object copy ID|PREFIX VIEW:DIR\n"
+"  object copy ID|PREFIX... VIEW:DIR\n"
 "  object id VIEW VIEW_PATH\n"
 "  object list [--orphaned]\n"
-"  object delete ID|PREFIX\n"
+"  object delete ID|PREFIX...\n"
 "  object delete --orphaned [--dry-run]\n"
 "\n"
 "Properties (on a file OR a directory's membership filter; multi-valued):\n"
@@ -42,6 +43,10 @@ static void print_usage(FILE *out) {
 "  prop list   [TARGET...] [--effective]\n"
 "  find --prop KEY[=VALUE] [--prop KEY[=VALUE]]...\n"
 "  TARGET: a path/name in your mount, VIEW:DIR, an object ID, or omitted=cwd\n"
+"\n"
+"Lists in files: @FILE reads a list from FILE (@- = standard input) in place of\n"
+"  object IDs (space/newline separated), of KEY=VALUE in prop set/unset and\n"
+"  --prop (one per line), and of HOST_PATH in object import (one per line).\n"
 "  (targets come last, like chmod; --flow/--effective apply to directories;\n"
 "   a tag is key 'tag')\n"
 "\n"
@@ -99,6 +104,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "mount"))   return cmd_mount  (argc, argv);
     if (!strcmp(cmd, "umount"))  return cmd_unmount(argc, argv);
     if (!strcmp(cmd, "check"))   return cmd_check  (argc, argv);
+    if (!strcmp(cmd, "reshard")) return cmd_reshard(argc, argv);
 
     fprintf(stderr, "vfs: unknown command '%s'\n", cmd);
     fprintf(stderr, "Run 'vfs --help' for usage.\n");

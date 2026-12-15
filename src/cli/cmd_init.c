@@ -34,6 +34,18 @@ int cmd_init(int argc, char **argv) {
     const char *schema   = cli_take_flag(&argc, argv, "--schema", 0);
     const char *reinit_s = cli_take_flag(&argc, argv, "--reinit", 1);
     int reinit = reinit_s != NULL;
+    const char *depth_s  = cli_take_flag(&argc, argv, "--shard-depth", 0);
+    int shard_depth = -1;                      /* -1 = default */
+    if (depth_s) {
+        char *end = NULL;
+        long v = strtol(depth_s, &end, 10);
+        if (!*depth_s || *end || v < 0 || v > VFS_SHARD_DEPTH_MAX) {
+            fprintf(stderr, "vfs init: --shard-depth must be 0..%d (got '%s')\n",
+                    VFS_SHARD_DEPTH_MAX, depth_s);
+            return 2;
+        }
+        shard_depth = (int)v;
+    }
 
     const char *store_path = (argc >= 3) ? argv[2] : NULL;
     if (!store_path) {
@@ -43,6 +55,7 @@ int cmd_init(int argc, char **argv) {
     if (!store_path || argc > 3) {
         fprintf(stderr,
 "Usage: vfs init [STORE_PATH] [--pg CONNINFO] [--schema NAME] [--reinit]\n"
+"                [--shard-depth N]\n"
 "\n"
 "  STORE_PATH    directory to hold config + content blobs. If omitted,\n"
 "                falls back to $VIEWFS_STORE.\n"
@@ -52,7 +65,12 @@ int cmd_init(int argc, char **argv) {
 "                Anything else falls through to libpq's PG* env vars /\n"
 "                compiled-in defaults.\n"
 "  --schema NAME Postgres schema name. Defaults to 'viewfs'.\n"
-"  --reinit      allow overwriting an existing config.toml.\n");
+"  --reinit      allow overwriting an existing config.toml.\n"
+"  --shard-depth N\n"
+"                how many directory levels objects/ is split into, two hex\n"
+"                characters of the object id per level (default 2 = 65,536\n"
+"                directories, good for 100 million files; 1 = 256; 3 = 16.7\n"
+"                million). Change it later with `vfs reshard N`.\n");
         return 2;
     }
 
@@ -77,7 +95,8 @@ int cmd_init(int argc, char **argv) {
         conninfo = built;
     }
 
-    vfs_error rc = vfs_store_create(store_path, conninfo, schema, reinit);
+    vfs_error rc = vfs_store_create_ex(store_path, conninfo, schema, reinit,
+                                       shard_depth);
     if (rc == VFS_ERR_EXISTS) {
         fprintf(stderr,
             "vfs: %s already initialized "

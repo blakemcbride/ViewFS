@@ -102,6 +102,32 @@ vfs_error vfs_store_create(const char *store_path,
                            const char *pg_schema,
                            int         reinit);
 
+/* Deepest supported objects/ sharding (directory levels of two hex chars). */
+#define VFS_SHARD_DEPTH_MAX 4
+
+/* As vfs_store_create, also choosing how deeply objects/ is sharded:
+ * 0..VFS_SHARD_DEPTH_MAX, or -1 for the default (2 for a new store; the
+ * existing store's depth when reinit=1). Re-initialising an existing store
+ * with a different depth is refused with VFS_ERR_BADARGS, because the content
+ * files would no longer be found -- use `vfs reshard` for that. */
+vfs_error vfs_store_create_ex(const char *store_path,
+                              const char *pg_conninfo,
+                              const char *pg_schema,
+                              int         reinit,
+                              int         shard_depth);
+
+/* The store's objects/ shard depth. */
+int vfs_store_shard_depth(const vfs_store *s);
+
+/* Where the content file of `id` lives (or would live) under a given shard
+ * depth, regardless of the store's configured depth. */
+vfs_error vfs_content_path_at_depth(const vfs_store *s, const vfs_object_id *id,
+                                    int depth, char *buf, size_t bufsz);
+
+/* Record a new shard depth in config.toml. This only rewrites the config; the
+ * caller (`vfs reshard`) must already have moved the content files. */
+vfs_error vfs_store_set_shard_depth(vfs_store *s, int depth);
+
 /* Open an existing store. The caller must vfs_store_close() it. */
 vfs_error vfs_store_open(const char *store_path, vfs_store **out);
 

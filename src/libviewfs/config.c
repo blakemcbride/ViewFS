@@ -87,6 +87,7 @@ vfs_error vfs_store_load_config(vfs_store *s) {
     char line[2048];
     char section[64] = "";
     vfs_error rc = VFS_OK;
+    int have_shard_depth = 0;
 
     while (fgets(line, sizeof line, f)) {
         char *t = str_trim(line);
@@ -114,6 +115,7 @@ vfs_error vfs_store_load_config(vfs_store *s) {
                 s->store_version = atoi(value);
             } else if (!strcmp(key, "shard_depth")) {
                 s->shard_depth = atoi(value);
+                have_shard_depth = 1;
             }
         } else if (!strcmp(section, "postgres")) {
             if (!strcmp(key, "conninfo")) {
@@ -133,7 +135,13 @@ vfs_error vfs_store_load_config(vfs_store *s) {
     if (rc != VFS_OK) return rc;
 
     if (s->store_version == 0) s->store_version = 1;
-    if (s->shard_depth   == 0) s->shard_depth   = VFS_SHARD_DEPTH;
+    /* No key at all = a store from before the depth was configurable. */
+    if (!have_shard_depth) s->shard_depth = VFS_SHARD_DEPTH_LEGACY;
+    if (s->shard_depth < 0 || s->shard_depth > VFS_SHARD_DEPTH_MAX) {
+        vfs_seterr(s, "invalid shard_depth %d in config (0..%d)",
+                   s->shard_depth, VFS_SHARD_DEPTH_MAX);
+        return VFS_ERR_CONFIG;
+    }
     if (s->schema[0] == '\0')
         snprintf(s->schema, sizeof s->schema, "%s", VFS_DEFAULT_SCHEMA);
     return VFS_OK;

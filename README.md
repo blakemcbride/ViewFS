@@ -101,7 +101,9 @@ The authoritative description of the model is `Design.md`.
 
 Implementation language: **C11**. Metadata lives in PostgreSQL via libpq;
 content blobs live on the host filesystem under `$STORE/objects/` named by
-object id and sharded one level by the first two hex chars.
+object id and spread over subdirectories taken from the id's leading hex
+characters (two levels by default, sized for many millions of files; see
+[Backing store layout](#backing-store-layout)).
 
 ## Building
 
@@ -165,7 +167,9 @@ libpq options.
 and creates the PostgreSQL `viewfs` schema with the tables defined in
 `src/libviewfs/migrations/0001_init.sql`. Pass `--schema NAME` to use a
 different schema name; pass `--reinit` to overwrite an existing
-`config.toml`.
+`config.toml`; pass `--shard-depth N` to choose how many directory levels
+`objects/` is split into (default 2; see
+[Backing store layout](#backing-store-layout)).
 
 ### Creating views and directories
 
@@ -271,7 +275,7 @@ echo 'Q3 revenue' > /tmp/q3.txt
 ./vfs dir ls docs /reports/2024
 ```
 
-`object import` copies content into `$STORE/objects/<aa>/<id>` via `tmp/` +
+`object import` copies content into `$STORE/objects/<aa>/<bb>/<id>` via `tmp/` +
 atomic `rename` and inserts the object row; `--into VIEW:DIR` then assigns
 that directory's effective pairs so the object appears there, and may be
 repeated. `--prop KEY=VALUE` (also repeatable) sets properties directly, with
@@ -400,6 +404,34 @@ getfattr -d /tmp/mnt/docs/reports/q3.txt
 setfattr -x user.viewfs.author /tmp/mnt/docs/reports/q3.txt
 ```
 
+#### Lists in files (`@FILE`)
+
+Wherever a command takes several of something, `@FILE` reads the list from a
+file (`@-` reads standard input). Blank lines and lines starting with `#` are
+ignored.
+
+| Where | The file holds |
+|---|---|
+| in place of object ids — `prop set`/`unset`/`list`, `object show`/`copy`/`delete` | ids, separated by spaces or newlines |
+| in place of the property — `prop set @F`, `prop unset @F` | one `KEY=VALUE` per line (for `unset`, `KEY` or `KEY=VALUE`) |
+| `--prop @F` — `object import`, `find` | one `KEY=VALUE` per line (for `find`, `KEY` or `KEY=VALUE`) |
+| in place of the path — `object import @F` | one host path per line |
+
+```sh
+./vfs prop set   @attributes.txt @ids.txt     # every attribute on every file
+./vfs prop unset @attributes.txt @ids.txt
+./vfs object import @paths.txt --prop @attributes.txt
+./vfs object import *.txt --prop kind=report  # several paths inline works too
+./vfs find --prop @attributes.txt             # must match every pair
+./vfs find --prop year=2019 | awk '{print $1}' | ./vfs object delete @-
+```
+
+A list is checked in full before anything is changed: an id list containing
+anything that is not an id, an attribute line that is malformed or uses a
+reserved key, an unreadable import path, or an empty list is an error and
+nothing is done. `object delete` deletes nothing if any id in the list is
+unknown.
+
 Through FUSE an xattr is single-valued: `setxattr` replaces every value of
 the key. Use `vfs prop set` to add multiple values for one key.
 
@@ -438,7 +470,7 @@ time — see [Security limitations](#security-limitations).
    missing object.
 2. **Content ↔ object cross-check** — every object has a content file of
    the recorded size; every content file under `objects/` has a matching
-   object row.
+   object row and sits in the directory the store's shard depth calls for.
 3. **Schema version** — `schema_migrations.version` matches the binary's
    expectation.
 4. **Checksum coverage** — counts file objects with/without a stored
@@ -507,7 +539,7 @@ make int-test      # just the integration suite
 
 ### Integration tests (`tests/integration/`)
 
-Eight `test_*.sh` scripts exercise the property model end-to-end:
+Ten `test_*.sh` scripts exercise the property model end-to-end:
 
 | File | Coverage |
 |---|---|
@@ -517,6 +549,8 @@ Eight `test_*.sh` scripts exercise the property model end-to-end:
 | `test_mount_write.sh` | create (gains dir props), `cp`, `cp -r` (tree nests), `mkdir`, `mv` of files (prop swap, incl. into a dir the file is already in) and directories, `rm` (object deleted), persistence across remount |
 | `test_dupnames.sh`    | two objects sharing a name in one dir are shown + addressable as `name~<idprefix>` (D2) |
 | `test_cross_view.sh`  | one object shared across two views by property match; upload-first then filter; isolation of plain folders; reserved `vfs.` keys |
+| `test_idfiles.sh`     | `@FILE` / `@-` lists of ids, attributes and import paths across `prop`, `object` and `find`; bad lists change nothing |
+| `test_shard.sh`       | `init --shard-depth`, `vfs reshard` up and down, refusal while mounted, recovery from an interrupted reshard, `--reinit` keeping the depth |
 | `test_check.sh`       | `vfs check` detects a deleted content file and exits non-zero |
 | `test_crash.sh`       | `kill -9` the daemon after `close(2)`; `vfs check` consistent; bytes survive remount |
 
@@ -589,12 +623,44 @@ ViewFS/
 $STORE/
 ├── config.toml                -- store_version, shard_depth, pg conninfo, schema
 ├── objects/
-│   └── a1/                    -- sharded by first 2 hex chars of object id
-│       └── a1f8…              -- raw content, name == full object id
+│   └── a1/                    -- 1st shard level: hex chars 1-2 of the object id
+│       └── f8/                -- 2nd shard level: hex chars 3-4
+│           └── a1f8…          -- raw content, name == full object id
 ├── tmp/                       -- staging for atomic content writes
 ├── daemons/                   -- per-view PID files
 └── logs/
 ```
+
+### Sharding `objects/` for millions of files
+
+A single directory holding millions of files is slow to work with, so content
+files are spread over subdirectories named after the leading hex characters
+of the object id, two characters (256 choices) per level. Ids are random, so
+the files spread evenly. The number of levels is the store's **shard depth**:
+
+| Depth | Layout | Directories | Files per directory at 10 million | at 100 million |
+|---|---|---|---|---|
+| 0 | `objects/<id>` | 1 | 10,000,000 | 100,000,000 |
+| 1 | `objects/aa/<id>` | 256 | ~39,000 | ~390,000 |
+| **2** (default) | `objects/aa/bb/<id>` | 65,536 | ~150 | ~1,500 |
+| 3 | `objects/aa/bb/cc/<id>` | 16.7 million | under 1 | ~6 |
+
+The default of 2 suits anything up to a few hundred million files. Depth 3
+only helps in the billions, and costs millions of nearly empty directories
+below that. The depth is recorded in `config.toml` and shown by `vfs status`.
+
+```sh
+./vfs init /srv/store --shard-depth 2    # choose at creation (2 is the default)
+./vfs reshard 2                          # convert an existing store
+```
+
+`vfs reshard N` moves every content file to where depth `N` puts it (a
+rename, so no content is copied), then updates `config.toml` and removes the
+emptied directories. Unmount every view first. It works from the files on
+disk and skips any already in place, so if it is interrupted, run it again;
+until it finishes, `vfs check` reports the moved files as being in the wrong
+directory. Stores created before this option existed are depth 1 and keep
+working as they are; `vfs init --reinit` never changes the depth.
 
 PostgreSQL holds all metadata in a single configurable schema (default
 `viewfs`): `objects` + multi-valued `object_props`, `views`, the per-view

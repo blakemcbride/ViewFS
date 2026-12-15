@@ -333,7 +333,29 @@ vfs_error vfs_store_create(const char *store_path,
                            const char *pg_conninfo,
                            const char *pg_schema,
                            int         reinit) {
+    return vfs_store_create_ex(store_path, pg_conninfo, pg_schema, reinit, -1);
+}
+
+int vfs_store_shard_depth(const vfs_store *s) {
+    return s ? s->shard_depth : 0;
+}
+
+vfs_error vfs_store_set_shard_depth(vfs_store *s, int depth) {
+    if (!s || depth < 0 || depth > VFS_SHARD_DEPTH_MAX) return VFS_ERR_BADARGS;
+    int old = s->shard_depth;
+    s->shard_depth = depth;
+    vfs_error rc = vfs_store_save_config(s);
+    if (rc != VFS_OK) s->shard_depth = old;
+    return rc;
+}
+
+vfs_error vfs_store_create_ex(const char *store_path,
+                              const char *pg_conninfo,
+                              const char *pg_schema,
+                              int         reinit,
+                              int         shard_depth) {
     if (!store_path) return VFS_ERR_BADARGS;
+    if (shard_depth < -1 || shard_depth > VFS_SHARD_DEPTH_MAX) return VFS_ERR_BADARGS;
 
     vfs_store local;
     memset(&local, 0, sizeof local);
@@ -344,12 +366,29 @@ vfs_error vfs_store_create(const char *store_path,
     if (pg_conninfo)
         snprintf(local.conninfo, sizeof local.conninfo, "%s", pg_conninfo);
     local.store_version = 1;
-    local.shard_depth   = VFS_SHARD_DEPTH;
+    local.shard_depth   = shard_depth >= 0 ? shard_depth : VFS_SHARD_DEPTH;
 
     char cfg[VFS_PATH_MAX];
     int n = snprintf(cfg, sizeof cfg, "%s/%s", store_path, VFS_CONFIG_FILE);
     if (n < 0 || (size_t)n >= sizeof cfg) return VFS_ERR_IO;
-    if (!reinit && access(cfg, F_OK) == 0) return VFS_ERR_EXISTS;
+    if (access(cfg, F_OK) == 0) {
+        if (!reinit) return VFS_ERR_EXISTS;
+        /* Re-initialising keeps the layout the content files are already in.
+         * Writing a different depth would orphan every one of them. */
+        vfs_store prev;
+        memset(&prev, 0, sizeof prev);
+        snprintf(prev.store_path, sizeof prev.store_path, "%s", store_path);
+        if (vfs_store_load_config(&prev) == VFS_OK) {
+            if (shard_depth >= 0 && shard_depth != prev.shard_depth) {
+                fprintf(stderr,
+                    "viewfs: this store uses shard depth %d; --reinit cannot "
+                    "change it to %d (use `vfs reshard %d`)\n",
+                    prev.shard_depth, shard_depth, shard_depth);
+                return VFS_ERR_BADARGS;
+            }
+            local.shard_depth = prev.shard_depth;
+        }
+    }
 
     vfs_error rc = vfs_store_mkskel(store_path);
     if (rc != VFS_OK) return rc;

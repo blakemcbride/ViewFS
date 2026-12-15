@@ -12,19 +12,29 @@
 
 #include "internal.h"
 
+/* Build the content path of `id` for a given shard depth: one "<xx>/" level
+ * per two leading hex chars of the id. */
+vfs_error vfs_content_path_at_depth(const vfs_store *s, const vfs_object_id *id,
+                                    int depth, char *buf, size_t bufsz) {
+    if (!s || !id || !buf) return VFS_ERR_BADARGS;
+    if (depth < 0 || depth > VFS_SHARD_DEPTH_MAX) return VFS_ERR_BADARGS;
+    int n = snprintf(buf, bufsz, "%s/%s/", s->store_path, VFS_OBJECTS_DIR);
+    if (n < 0 || (size_t)n >= bufsz) return VFS_ERR_IO;
+    size_t off = (size_t)n;
+    for (int i = 0; i < depth; i++) {
+        if (off + 4 >= bufsz) return VFS_ERR_IO;
+        buf[off++] = id->hex[2 * i];
+        buf[off++] = id->hex[2 * i + 1];
+        buf[off++] = '/';
+    }
+    n = snprintf(buf + off, bufsz - off, "%s", id->hex);
+    return (n < 0 || (size_t)n >= bufsz - off) ? VFS_ERR_IO : VFS_OK;
+}
+
 vfs_error vfs_content_path_internal(const vfs_store *s, const vfs_object_id *id,
                                     char *buf, size_t bufsz) {
-    if (!s || !id || !buf) return VFS_ERR_BADARGS;
-    /* shard_depth=1 → first two hex chars; depth 0 → no shard subdir */
-    int depth = s->shard_depth > 0 ? s->shard_depth : 0;
-    if (depth == 0) {
-        int n = snprintf(buf, bufsz, "%s/%s/%s",
-                         s->store_path, VFS_OBJECTS_DIR, id->hex);
-        return (n < 0 || (size_t)n >= bufsz) ? VFS_ERR_IO : VFS_OK;
-    }
-    int n = snprintf(buf, bufsz, "%s/%s/%.2s/%s",
-                     s->store_path, VFS_OBJECTS_DIR, id->hex, id->hex);
-    return (n < 0 || (size_t)n >= bufsz) ? VFS_ERR_IO : VFS_OK;
+    if (!s) return VFS_ERR_BADARGS;
+    return vfs_content_path_at_depth(s, id, s->shard_depth, buf, bufsz);
 }
 
 vfs_error vfs_content_path(const vfs_store *s, const vfs_object_id *id,
@@ -32,15 +42,28 @@ vfs_error vfs_content_path(const vfs_store *s, const vfs_object_id *id,
     return vfs_content_path_internal(s, id, buf, bufsz);
 }
 
+static int fsync_parent_dir(const char *path);
+
+/* Make sure every shard directory on the way to `id`'s content file exists.
+ * A level that had to be created is made durable by fsyncing its parent. */
 static vfs_error ensure_shard_dir(const vfs_store *s, const vfs_object_id *id) {
-    if (s->shard_depth <= 0) return VFS_OK;
     char dir[VFS_PATH_MAX];
-    int n = snprintf(dir, sizeof dir, "%s/%s/%.2s",
-                     s->store_path, VFS_OBJECTS_DIR, id->hex);
+    int n = snprintf(dir, sizeof dir, "%s/%s", s->store_path, VFS_OBJECTS_DIR);
     if (n < 0 || (size_t)n >= sizeof dir) return VFS_ERR_IO;
-    if (mkdir(dir, 0755) == 0) return VFS_OK;
-    if (errno == EEXIST) return VFS_OK;
-    return VFS_ERR_IO;
+    size_t off = (size_t)n;
+    for (int i = 0; i < s->shard_depth; i++) {
+        if (off + 4 >= sizeof dir) return VFS_ERR_IO;
+        dir[off++] = '/';
+        dir[off++] = id->hex[2 * i];
+        dir[off++] = id->hex[2 * i + 1];
+        dir[off]   = '\0';
+        if (mkdir(dir, 0755) == 0) {
+            if (fsync_parent_dir(dir) != 0) return VFS_ERR_IO;
+        } else if (errno != EEXIST) {
+            return VFS_ERR_IO;
+        }
+    }
+    return VFS_OK;
 }
 
 /* Open the parent directory of `path` and fsync it. This is the standard

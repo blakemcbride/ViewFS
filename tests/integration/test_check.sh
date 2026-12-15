@@ -17,9 +17,11 @@ assert_eq "$rc" "0" "healthy store: check exits 0"
 assert_contains "$out" "Store is consistent." "healthy store reported consistent"
 assert_contains "$out" "directories with bad name/parent:   0" "dir structure ok"
 
-# Corrupt the store: remove the object's content blob (sharded by id[0:2]).
-shard="${id:0:2}"
-rm -f "$STORE/objects/$shard/$id"
+# Corrupt the store: remove the object's content blob. It lives two shard
+# levels down by default: objects/<id[0:2]>/<id[2:4]>/<id>.
+blob="$STORE/objects/${id:0:2}/${id:2:2}/$id"
+[[ -f "$blob" ]] || { echo "FAIL: blob not at the default depth-2 path $blob" >&2; exit 1; }
+rm -f "$blob"
 
 set +e
 out=$("$VFS" check); rc=$?

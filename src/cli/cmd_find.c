@@ -7,13 +7,12 @@
 
 #include "common.h"
 
-#define MAX_PAIRS 32
-
 static int usage(void) {
     fprintf(stderr,
 "Usage: vfs find --prop KEY[=VALUE] [--prop KEY[=VALUE]]...\n"
 "  Lists objects whose properties satisfy every --prop pair.\n"
-"  A bare KEY (no =VALUE) matches any value of that key.\n");
+"  A bare KEY (no =VALUE) matches any value of that key.\n"
+"  --prop @FILE reads pairs from FILE, one per line (@- = standard input).\n");
     return 2;
 }
 
@@ -24,43 +23,46 @@ static void print_object(const vfs_object_info *o, void *ud) {
 }
 
 int cmd_find(int argc, char **argv) {
-    /* Collect every --prop occurrence. */
-    char *specs[MAX_PAIRS];
-    int nspecs = 0;
+    /* Collect every --prop occurrence (each may be @FILE). */
+    cli_strlist specs = { 0 };
     for (;;) {
         const char *p = cli_take_flag(&argc, argv, "--prop", 0);
         if (!p) break;
-        if (nspecs >= MAX_PAIRS) {
-            fprintf(stderr, "vfs: too many --prop flags (max %d)\n", MAX_PAIRS);
+        if (cli_add_arg_or_file(&specs, p, "attribute") != 0) {
+            cli_strlist_free(&specs);
             return 2;
         }
-        specs[nspecs] = strdup(p);
-        if (!specs[nspecs]) { fprintf(stderr, "vfs: out of memory\n"); return 2; }
-        nspecs++;
     }
-    if (nspecs == 0) { for (int i = 0; i < nspecs; i++) free(specs[i]); return usage(); }
+    if (specs.n == 0) return usage();
 
     int rc_open = 0;
     vfs_store *s = cli_open_store(&argc, argv, &rc_open);
-    if (!s) { for (int i = 0; i < nspecs; i++) free(specs[i]); return rc_open; }
+    if (!s) { cli_strlist_free(&specs); return rc_open; }
 
     if (argc != 2) {
-        for (int i = 0; i < nspecs; i++) free(specs[i]);
+        cli_strlist_free(&specs);
         vfs_store_close(s);
         return usage();
     }
 
-    vfs_prop_pair pairs[MAX_PAIRS];
-    for (int i = 0; i < nspecs; i++) {
-        char *eq = strchr(specs[i], '=');
-        if (eq) { *eq = '\0'; pairs[i].key = specs[i]; pairs[i].value = eq + 1; }
-        else    { pairs[i].key = specs[i]; pairs[i].value = NULL; }
+    vfs_prop_pair *pairs = malloc((size_t)specs.n * sizeof *pairs);
+    if (!pairs) {
+        fprintf(stderr, "vfs: out of memory\n");
+        cli_strlist_free(&specs);
+        vfs_store_close(s);
+        return 1;
+    }
+    for (int i = 0; i < specs.n; i++) {
+        char *eq = strchr(specs.v[i], '=');
+        if (eq) { *eq = '\0'; pairs[i].key = specs.v[i]; pairs[i].value = eq + 1; }
+        else    { pairs[i].key = specs.v[i]; pairs[i].value = NULL; }
     }
 
-    vfs_error e = vfs_find_by_props(s, pairs, nspecs, print_object, NULL);
+    vfs_error e = vfs_find_by_props(s, pairs, specs.n, print_object, NULL);
     int rc = (e == VFS_OK) ? 0 : cli_perror(s, e, "find");
 
-    for (int i = 0; i < nspecs; i++) free(specs[i]);
+    free(pairs);
+    cli_strlist_free(&specs);
     vfs_store_close(s);
     return rc;
 }

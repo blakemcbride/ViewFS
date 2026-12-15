@@ -63,8 +63,9 @@ blobs and configuration.
 $STORE/
   config.toml              # store_version, pg conninfo, shard depth, defaults
   objects/
-    a1/                    # sharded by first 2 hex chars of object id
-      a1f8...e9            # raw content, file name == object id
+    a1/                    # shard level 1: hex chars 1-2 of the object id
+      f8/                  # shard level 2: hex chars 3-4
+        a1f8...e9          # raw content, file name == object id
   tmp/                     # staging dir for atomic content writes
   daemons/
     programming.pid        # written by vfs-fuse on mount
@@ -72,15 +73,42 @@ $STORE/
     fuse-programming.log
 ```
 
-Shard depth 1 (256 directories) keeps directories under ~4k entries for
-repositories up to roughly 1M objects — enough for a prototype. The
+**Sharding.** Content files are spread over `shard_depth` directory levels,
+each named by the next two hex characters of the object id. Ids are uniformly
+random, so every level divides the files evenly by 256:
+
+| Depth | Layout | Directories | Files per directory at 10 million | at 100 million |
+|---|---|---|---|---|
+| 0 | `objects/<id>` | 1 | 10,000,000 | 100,000,000 |
+| 1 | `objects/aa/<id>` | 256 | ~39,000 | ~390,000 |
+| **2** (default) | `objects/aa/bb/<id>` | 65,536 | ~150 | ~1,500 |
+| 3 | `objects/aa/bb/cc/<id>` | 16.7 million | under 1 | ~6 |
+
+The default is 2, which keeps directories small into the hundreds of millions
+of objects; 0..4 are accepted. The path is a pure function of `(id, depth)`
+(`vfs_content_path_at_depth`), so no lookup is involved, and shard directories
+are created on demand (and fsynced) when the first file lands in them. The
 sharded layout is **never exposed through the mount**.
+
+The depth is fixed for a store and recorded in `config.toml`; a config with no
+`shard_depth` key is a pre-existing store and means depth 1.
+`vfs init --shard-depth N` sets it at creation, and `--reinit` keeps whatever
+the store already has (a different explicit value is refused, since the
+content would no longer be found). `vfs reshard N` converts a store: it
+refuses to run while any of the store's daemons is alive, walks `objects/`
+moving each id-named file to its depth-`N` path with `rename(2)`, and only if
+every move succeeded does it `syncfs`, write the new depth to `config.toml`
+and prune the emptied directories. Because it works from the files on disk
+rather than the database and leaves correctly placed files alone, it is
+idempotent and is simply re-run after an interruption; in the meantime
+`vfs check` counts the moved files as "in the wrong directory" and never
+deletes them.
 
 Example `config.toml`:
 
 ```toml
 store_version = 1
-shard_depth   = 1
+shard_depth   = 2
 
 [postgres]
 conninfo = "host=/var/run/postgresql dbname=viewfs user=blake"
@@ -449,7 +477,7 @@ concurrent mutations.
 ### 5.6 File I/O is pass-through (with incremental checksum)
 
 `open` resolves the mapping, fetches the object_id, opens
-`objects/<aa>/<id>` with the FUSE-supplied flags, and allocates a
+the object's content file (§2) with the FUSE-supplied flags, and allocates a
 `struct vfs_ofile { fd, writable, modified, sha_live, known_size, sha }`
 which is stashed (by pointer) in `fi->fh`. `read`, `write`, `truncate`,
 `fsync`, `release` operate on `o->fd`.
@@ -559,7 +587,7 @@ vfs prop unset  KEY[=VALUE] [TARGET...]
 vfs prop list   [TARGET...] [--effective]
 vfs find --prop KEY[=VALUE] [--prop KEY[=VALUE]]...   # AND across pairs
 
-vfs object import HOST_PATH [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...
+vfs object import HOST_PATH... [--name NAME] [--prop KEY=VALUE]... [--into VIEW:DIR]...
 vfs object show ID|PREFIX
 vfs object name ID|PREFIX [NEWNAME]           # get/set the intrinsic name
 vfs object copy ID|PREFIX VIEW:DIR            # D4 lossless copy
@@ -582,12 +610,29 @@ points:
 - `TARGET` is an object id/prefix, a `VIEW:DIR`, or — inside a mount — a
   path/name resolved against the cwd. `prop` decides file-vs-directory from
   what the target names. `--flow`/`--effective` apply only to directories.
+- **`@FILE` lists.** Wherever a command takes several of something, `@FILE`
+  reads the list from a file and `@-` from standard input:
+  - *object ids* (`prop set`/`unset`/`list`, `object show`/`copy`/`delete`):
+    whitespace-separated, `#` to end of line is a comment, and every token
+    must be hex digits only, so a list cannot inject a flag or a path
+    (`cli_expand_id_files`);
+  - *properties* (the `KEY=VALUE` of `prop set`/`unset`, and `--prop` of
+    `object import` and `find`) and *host paths* (`object import`): one per
+    line, surrounding whitespace trimmed, blank lines and lines beginning
+    with `#` skipped, the rest verbatim so values and paths may contain
+    spaces (`cli_add_arg_or_file`).
+  Position decides which kind a list is: in `prop set @a @b`, `@a` is
+  properties and `@b` is ids. Every list is validated in full before anything
+  is changed, and an empty list is an error (never "no targets", which for
+  `prop` would mean the current directory). `object delete` resolves the whole
+  list before deleting anything; `object import` checks every path is readable
+  before importing any.
 - `object import --prop KEY=VALUE` (repeatable) sets properties on the new
   object directly; a malformed or reserved `--prop` imports nothing.
 - `object import --into VIEW:DIR` assigns `effective(V,DIR)`'s pairs to the
   imported object (so it appears in `DIR`); it may be repeated to place the
   object in several directories. `--name` overrides the basename.
-  Content is copied into `objects/<aa>/<id>` via `tmp/` + atomic `rename`; a
+  Content is copied into `objects/<aa>/<bb>/<id>` via `tmp/` + atomic `rename`; a
   metadata-insert failure after the write unlinks the content to avoid an
   orphan.
 - Prefix matching on object IDs uses PK range queries
@@ -629,7 +674,7 @@ What the daemon enforces:
 - Canonicalizer rejects any path resolving above `/`, killing `..` escape
   (spec §11.1.1, test #20).
 - Guessing backing-store paths through the mount is impossible: the daemon
-  never opens by path string; it opens `objects/<aa>/<object_id>` and
+  never opens by path string; it opens `objects/<aa>/<bb>/<object_id>` and
   `object_id` is only obtainable via SQL (spec §11.1.5).
 - Symlink targets, when implemented, are canonicalized at creation;
   symlinks with absolute or escaping targets are rejected (spec §11.1.2).
@@ -698,7 +743,8 @@ with a `~<idprefix>` suffix (D2) resolves back to its object.
      `view_dirs` row reachable from its root; consistent `name`/
      `parent_path`), and orphan `object_props` rows.
   2. **Content↔object** — every file object has a content file of the
-     expected size; every content file under `objects/<aa>/` has an object
+     expected size; every content file under `objects/` is in the directory its
+     shard depth calls for and has an object
      row (symlink objects are skipped).
   3. **Migrations** — `schema_migrations.version` matches the binary's
      expected version (1).

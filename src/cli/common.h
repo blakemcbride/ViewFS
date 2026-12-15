@@ -51,6 +51,38 @@ int cli_foreach_viewfs_mount(
 int cli_resolve_dir(int n, const char *a0, const char *a1,
                     char *view_out, size_t vsz, char *dir_out, size_t dsz);
 
+/* Expand "@FILE" arguments into the object ids listed in FILE.
+ *
+ * Every argument at index >= first that begins with '@' is replaced, in
+ * place, by the ids read from the named file ("@-" reads standard input).
+ * Ids in the file are separated by any whitespace (spaces, tabs, newlines);
+ * '#' starts a comment that runs to the end of the line. Each id may be a
+ * full id or a unique prefix, and must consist of hex digits only, so a list
+ * file can never smuggle in a flag or a path.
+ *
+ * On success *argc / *argv describe the expanded vector (argv itself is left
+ * untouched when nothing needed expanding) and 0 is returned. On failure
+ * (unreadable file, a token that is not an id, or a file with no ids at all)
+ * a message is printed and -1 is returned. */
+int cli_expand_id_files(int *argc, char ***argv, int first);
+
+/* A growable list of heap-allocated strings. Zero-initialise before use. */
+typedef struct { char **v; int n, cap; } cli_strlist;
+int  cli_strlist_add(cli_strlist *l, const char *s);     /* copies s; 0 or -1 */
+void cli_strlist_free(cli_strlist *l);
+
+/* Append `arg` to `l` -- or, when `arg` begins with '@', append every entry
+ * of the file it names instead ("@-" reads standard input). Entries are one
+ * per line: surrounding whitespace is trimmed, blank lines and lines whose
+ * first character is '#' are skipped, and everything else on the line is
+ * kept verbatim (so a value may contain spaces). `what` names the kind of
+ * thing being read, for messages (e.g. "attribute"). A file with no entries
+ * is an error. Returns 0, or -1 after printing a message.
+ *
+ * Use this for attributes (KEY=VALUE) and paths; use cli_expand_id_files()
+ * for object ids, which are whitespace-separated and strictly validated. */
+int cli_add_arg_or_file(cli_strlist *l, const char *arg, const char *what);
+
 /* Subcommand entry points. */
 int cmd_init   (int argc, char **argv);
 int cmd_status (int argc, char **argv);
@@ -63,5 +95,6 @@ int cmd_mount  (int argc, char **argv);
 int cmd_mounts (int argc, char **argv);
 int cmd_unmount(int argc, char **argv);
 int cmd_check  (int argc, char **argv);
+int cmd_reshard(int argc, char **argv);
 
 #endif

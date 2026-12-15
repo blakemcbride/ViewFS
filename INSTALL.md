@@ -301,7 +301,7 @@ init recreate it.
 
 **Where does data live?**
 - PostgreSQL schema (configurable, default `viewfs`): every row.
-- `$STORE/objects/<aa>/<id>`: raw file contents, one file per object.
+- `$STORE/objects/<aa>/<bb>/<id>`: raw file contents, one file per object.
 - `$STORE/config.toml`: store-local config; reading this tells you
   the conninfo and schema name.
 

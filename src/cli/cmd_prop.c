@@ -36,8 +36,8 @@ struct prop_target {
 static void print_usage(FILE *out) {
     fprintf(out,
 "Usage: vfs prop <subcommand>\n"
-"  prop set    KEY=VALUE   [TARGET...] [--flow]\n"
-"  prop unset  KEY[=VALUE] [TARGET...]\n"
+"  prop set    KEY=VALUE|@FILE   [TARGET...] [--flow]\n"
+"  prop unset  KEY[=VALUE]|@FILE [TARGET...]\n"
 "  prop list   [TARGET...] [--effective]\n"
 "\n"
 "  The operation applies to every TARGET; omit them to use the directory you\n"
@@ -45,6 +45,11 @@ static void print_usage(FILE *out) {
 "    .  / path / name  resolved against your cwd; dir -> filter, file -> props\n"
 "    VIEW:DIR          a directory in any view (e.g. docs:/reports)\n"
 "    ID|PREFIX         an object (file) by id\n"
+"    @FILE             every object id listed in FILE (@- = standard input);\n"
+"                      ids separated by spaces or newlines, # starts a comment\n"
+"  In place of the property, @FILE applies every property listed in FILE,\n"
+"  one KEY=VALUE per line (for unset, KEY or KEY=VALUE):\n"
+"    vfs prop set @attributes.txt @ids.txt\n"
 "  A property is written KEY=VALUE; for unset the value is optional and a\n"
 "  bare KEY removes every value of that key.\n"
 "  --flow / --effective apply to directory targets.\n");
@@ -144,74 +149,92 @@ int cmd_prop(int argc, char **argv) {
     struct prop_target t;
     int rc;
 
-    if (!strcmp(sub, "set")) {
-        /* KEY=VALUE [TARGET...]: set the property on each TARGET (or the cwd
-         * directory when none are given). */
+    /* Expand "@FILE" targets into the object ids listed in FILE. Targets
+     * start after KEY=VALUE for set/unset, straight after the verb for list. */
+    {
+        int first = strcmp(sub, "list") ? 4 : 3;
+        if (cli_expand_id_files(&argc, &argv, first) != 0) { rc = 2; goto done; }
+    }
+
+    if (!strcmp(sub, "set") || !strcmp(sub, "unset")) {
+        /* set   KEY=VALUE|@FILE   [TARGET...]
+         * unset KEY[=VALUE]|@FILE [TARGET...]
+         * Apply every property to every TARGET (or to the cwd directory when
+         * none are given). @FILE holds one property per line. Everything is
+         * checked before anything is changed. */
+        int setting = !strcmp(sub, "set");
         if (argc < 4) { rc = usage(); goto done; }
-        char *spec = strdup(argv[3]);
-        char *eq = spec ? strchr(spec, '=') : NULL;
-        if (!eq) {
-            fprintf(stderr, "vfs: prop set needs KEY=VALUE\n");
-            free(spec); rc = usage(); goto done;
+        cli_strlist specs = { 0 };
+        if (cli_add_arg_or_file(&specs, argv[3], "attribute") != 0) {
+            cli_strlist_free(&specs); rc = 2; goto done;
         }
-        *eq = '\0';
-        const char *key = spec, *val = eq + 1;
-        if (vfs_prop_key_reserved(key)) {
-            fprintf(stderr, "vfs: '%s' is a reserved key and cannot be set\n", key);
-            free(spec); rc = 2; goto done;
+        for (int j = 0; j < specs.n; j++) {
+            char *eq = strchr(specs.v[j], '=');
+            size_t klen = eq ? (size_t)(eq - specs.v[j]) : strlen(specs.v[j]);
+            if (setting && !eq) {
+                fprintf(stderr, "vfs: prop set needs KEY=VALUE (got '%s')\n", specs.v[j]);
+                cli_strlist_free(&specs); rc = 2; goto done;
+            }
+            if (klen == 0) {
+                fprintf(stderr, "vfs: empty property key in '%s'\n", specs.v[j]);
+                cli_strlist_free(&specs); rc = 2; goto done;
+            }
+            if (vfs_prop_key_reserved(specs.v[j])) {
+                fprintf(stderr, "vfs: '%.*s' is a reserved key and cannot be %s\n",
+                        (int)klen, specs.v[j], setting ? "set" : "unset");
+                cli_strlist_free(&specs); rc = 2; goto done;
+            }
         }
+        /* Split each "KEY=VALUE" in place into key and value. */
+        const char **vals = calloc((size_t)specs.n, sizeof *vals);
+        if (!vals) {
+            fprintf(stderr, "vfs: out of memory\n");
+            cli_strlist_free(&specs); rc = 1; goto done;
+        }
+        for (int j = 0; j < specs.n; j++) {
+            char *eq = strchr(specs.v[j], '=');
+            if (eq) { *eq = '\0'; vals[j] = eq + 1; }
+        }
+
         int ntgt = argc - 4, count = ntgt > 0 ? ntgt : 1;
         rc = 0;
         for (int i = 0; i < count; i++) {
             const char *tok = ntgt > 0 ? argv[4 + i] : NULL;
             if (resolve_target(s, tok, &t)) { rc = 1; continue; }
             target_label(&t, label, sizeof label);
-            vfs_error e;
-            if (t.kind == TGT_DIR) {
-                e = vfs_dir_prop_set(s, t.view, t.dir, key, val, flow_flag != NULL);
-            } else if (flow_flag) {
+            if (setting && t.kind != TGT_DIR && flow_flag) {
                 fprintf(stderr, "vfs: --flow applies only to directories\n");
                 rc = 2; continue;
-            } else {
-                e = vfs_object_prop_add(s, &t.id, key, val);
             }
-            if (e != VFS_OK) rc = cli_perror(s, e, "prop set");
-            else printf("%s  %s=%s%s\n", label, key, val,
-                        (t.kind == TGT_DIR && flow_flag) ? " (flow)" : "");
-        }
-        free(spec);
-    } else if (!strcmp(sub, "unset")) {
-        /* KEY[=VALUE] [TARGET...]: remove the property from each TARGET (or the
-         * cwd directory). A bare KEY removes every value of that key. */
-        if (argc < 4) { rc = usage(); goto done; }
-        char *spec = strdup(argv[3]);
-        char *eq = spec ? strchr(spec, '=') : NULL;
-        const char *val = NULL;
-        if (eq) { *eq = '\0'; val = eq + 1; }
-        const char *key = spec;
-        if (vfs_prop_key_reserved(key)) {
-            fprintf(stderr, "vfs: '%s' is a reserved key and cannot be unset\n", key);
-            free(spec); rc = 2; goto done;
-        }
-        int ntgt = argc - 4, count = ntgt > 0 ? ntgt : 1;
-        rc = 0;
-        for (int i = 0; i < count; i++) {
-            const char *tok = ntgt > 0 ? argv[4 + i] : NULL;
-            if (resolve_target(s, tok, &t)) { rc = 1; continue; }
-            target_label(&t, label, sizeof label);
-            vfs_error e = (t.kind == TGT_DIR)
-                ? vfs_dir_prop_delete(s, t.view, t.dir, key, val)
-                : vfs_object_prop_unset(s, &t.id, key, val);
-            if (e == VFS_ERR_NOTFOUND) {
-                fprintf(stderr, "vfs: %s has no matching property\n", label);
-                rc = 1;
-            } else if (e != VFS_OK) {
-                rc = cli_perror(s, e, "prop unset");
-            } else {
-                printf("Unset %s %s%s%s\n", label, key, val ? "=" : "", val ? val : "");
+            for (int j = 0; j < specs.n; j++) {
+                const char *key = specs.v[j], *val = vals[j];
+                vfs_error e;
+                if (setting) {
+                    e = (t.kind == TGT_DIR)
+                        ? vfs_dir_prop_set(s, t.view, t.dir, key, val, flow_flag != NULL)
+                        : vfs_object_prop_add(s, &t.id, key, val);
+                    if (e != VFS_OK) rc = cli_perror(s, e, "prop set");
+                    else printf("%s  %s=%s%s\n", label, key, val,
+                                (t.kind == TGT_DIR && flow_flag) ? " (flow)" : "");
+                } else {
+                    e = (t.kind == TGT_DIR)
+                        ? vfs_dir_prop_delete(s, t.view, t.dir, key, val)
+                        : vfs_object_prop_unset(s, &t.id, key, val);
+                    if (e == VFS_ERR_NOTFOUND) {
+                        fprintf(stderr, "vfs: %s has no matching property %s%s%s\n",
+                                label, key, val ? "=" : "", val ? val : "");
+                        rc = 1;
+                    } else if (e != VFS_OK) {
+                        rc = cli_perror(s, e, "prop unset");
+                    } else {
+                        printf("Unset %s %s%s%s\n", label, key,
+                               val ? "=" : "", val ? val : "");
+                    }
+                }
             }
         }
-        free(spec);
+        free(vals);
+        cli_strlist_free(&specs);
     } else if (!strcmp(sub, "list")) {
         /* [TARGET...]: list properties of each TARGET (or the cwd directory). */
         int ntgt = argc - 3, count = ntgt > 0 ? ntgt : 1;

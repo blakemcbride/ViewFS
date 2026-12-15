@@ -7,7 +7,21 @@
 #include "viewfs/viewfs.h"
 
 #define VFS_DEFAULT_SCHEMA "viewfs"
-#define VFS_SHARD_DEPTH    1
+/* Content blobs live at objects/<aa>/<bb>/.../<id>: one directory level per
+ * two leading hex characters of the id, `shard_depth` levels deep. Ids are
+ * uniformly random, so each level divides the files evenly by 256.
+ *
+ *   depth 0: objects/<id>                 1 directory
+ *   depth 1: objects/aa/<id>              256 directories
+ *   depth 2: objects/aa/bb/<id>           65,536 directories   (default)
+ *   depth 3: objects/aa/bb/cc/<id>        16,777,216 directories
+ *
+ * Depth 2 keeps directories around 150 entries at 10 million objects and
+ * 1,500 at 100 million. The depth is recorded in config.toml and is fixed
+ * for a store; `vfs reshard` converts a store to a different depth. A config
+ * with no shard_depth key is a pre-existing store and means depth 1. */
+#define VFS_SHARD_DEPTH         2
+#define VFS_SHARD_DEPTH_LEGACY  1
 
 /* Reserved property-key namespace. Keys beginning with "vfs." are managed by
  * the system and rejected from user set/unset paths (CLI + xattr). The dot
